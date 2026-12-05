@@ -1,4 +1,6 @@
-export const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
+export const API_URL = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000')
+  .trim()
+  .replace(/\/+$/, '')
 const AUTH_TOKEN_KEY = 'cropcare_auth_token'
 
 export function getAuthToken() {

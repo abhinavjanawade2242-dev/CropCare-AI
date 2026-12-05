@@ -154,7 +154,7 @@ DEFAULT_ORIGINS = (
     "http://127.0.0.1:3000"
 )
 ALLOWED_ORIGINS = [
-    origin.strip()
+    origin.strip().rstrip("/")
     for origin in os.getenv("ALLOWED_ORIGINS", DEFAULT_ORIGINS).split(",")
     if origin.strip()
 ]
