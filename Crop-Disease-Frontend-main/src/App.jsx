@@ -11,15 +11,53 @@ import { LanguageProvider, useLanguage } from './context/LanguageContext'
 import { PwaInstallProvider } from './context/PwaInstallContext'
 import { VideoReelProvider } from './context/VideoReelContext'
 
-const Home = lazy(() => import('./pages/Home'))
-const Detect = lazy(() => import('./pages/Detect'))
-const Library = lazy(() => import('./pages/Library'))
-const History = lazy(() => import('./pages/History'))
-const Guide = lazy(() => import('./pages/Guide'))
-const Login = lazy(() => import('./pages/Login'))
-const Register = lazy(() => import('./pages/Register'))
-const AdminAgronomists = lazy(() => import('./pages/AdminAgronomists'))
-const NotFound = lazy(() => import('./pages/NotFound'))
+const RELOAD_FLAG = 'cropcare_chunk_reloaded'
+
+function lazyWithRetry(importer) {
+  return lazy(async () => {
+    try {
+      const mod = await importer()
+      try {
+        sessionStorage.removeItem(RELOAD_FLAG)
+      } catch {
+        // Ignore storage errors
+      }
+      return mod
+    } catch (err) {
+      const msg = String(err?.message || err || '')
+      const isChunkError =
+        /dynamically imported module|Importing a module script failed|Loading chunk|Failed to fetch/i.test(
+          msg
+        )
+      if (isChunkError && typeof window !== 'undefined') {
+        let alreadyReloaded = false
+        try {
+          alreadyReloaded = sessionStorage.getItem(RELOAD_FLAG) === '1'
+          if (!alreadyReloaded) {
+            sessionStorage.setItem(RELOAD_FLAG, '1')
+          }
+        } catch {
+          // Ignore storage errors
+        }
+        if (!alreadyReloaded) {
+          window.location.reload()
+          return new Promise(() => {})
+        }
+      }
+      throw err
+    }
+  })
+}
+
+const Home = lazyWithRetry(() => import('./pages/Home'))
+const Detect = lazyWithRetry(() => import('./pages/Detect'))
+const Library = lazyWithRetry(() => import('./pages/Library'))
+const History = lazyWithRetry(() => import('./pages/History'))
+const Guide = lazyWithRetry(() => import('./pages/Guide'))
+const Login = lazyWithRetry(() => import('./pages/Login'))
+const Register = lazyWithRetry(() => import('./pages/Register'))
+const AdminAgronomists = lazyWithRetry(() => import('./pages/AdminAgronomists'))
+const NotFound = lazyWithRetry(() => import('./pages/NotFound'))
 
 function OfflineStatusBanner() {
   const { t } = useLanguage()
@@ -85,6 +123,21 @@ function AnimatedRoutes() {
 }
 
 function App() {
+  useEffect(() => {
+    const onPreloadError = () => {
+      try {
+        if (sessionStorage.getItem(RELOAD_FLAG) !== '1') {
+          sessionStorage.setItem(RELOAD_FLAG, '1')
+          window.location.reload()
+        }
+      } catch {
+        window.location.reload()
+      }
+    }
+    window.addEventListener('vite:preloadError', onPreloadError)
+    return () => window.removeEventListener('vite:preloadError', onPreloadError)
+  }, [])
+
   return (
     <ErrorBoundary>
       <MotionConfig reducedMotion="user">

@@ -27,9 +27,18 @@ export default class ErrorBoundary extends Component {
             </p>
             <button
               type="button"
-              onClick={() => {
+              onClick={async () => {
+                try {
+                  sessionStorage.removeItem('cropcare_chunk_reloaded')
+                  if ('caches' in window) {
+                    const keys = await caches.keys()
+                    await Promise.all(keys.map((k) => caches.delete(k)))
+                  }
+                } catch {
+                  // Ignore cache errors
+                }
                 this.setState({ hasError: false, message: '' })
-                window.location.href = '/'
+                window.location.reload()
               }}
               className="mt-6 rounded-xl bg-gradient-to-r from-emerald-400 to-lime-400 px-6 py-2.5 text-sm font-extrabold text-emerald-950"
             >
