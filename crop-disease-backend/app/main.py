@@ -869,7 +869,6 @@ def analytics_radar(_user: Optional[dict] = Depends(require_auth_in_strict_mode)
 
 @app.post("/auth/request-otp")
 def request_auth_otp(payload: OtpRequestPayload, request: Request):
-    ident, channel = detect_and_normalize_identifier(payload.identifier, payload.channel)
     purpose = (payload.purpose or "register").strip().lower()
     if purpose not in ("register", "reset"):
         raise HTTPException(
@@ -877,27 +876,48 @@ def request_auth_otp(payload: OtpRequestPayload, request: Request):
             detail="OTP is used only for 'register' or 'reset' (login uses username/email + password directly).",
         )
 
+    raw_ident = (payload.identifier or "").strip().lower()
     client_ip = get_client_ip(request)
-    check_otp_rate_limit(ident, client_ip)
-    record_audit_log(
-        event_type="otp_requested",
-        target_identifier=ident,
-        ip_address=client_ip,
-        detail=f"purpose={purpose}",
-    )
 
-    existing_profile = USER_HASH_TABLE.get(ident) or get_user_by_identifier(ident)
-    # Anti-email-enumeration: return identical masked 200 payload if ineligible
-    if (purpose == "register" and existing_profile is not None) or (
-        purpose == "reset" and existing_profile is None
-    ):
-        return {
-            "challenge_id": uuid.uuid4().hex,
-            "channel": channel,
-            "masked_target": mask_contact(ident, channel),
-            "expires_in_seconds": 300,
-            "delivery_mode": "smtp_email",
-        }
+    if purpose == "reset":
+        if not raw_ident:
+            raise HTTPException(
+                status_code=400,
+                detail="Please enter your registered email or username.",
+            )
+        check_otp_rate_limit(raw_ident, client_ip)
+        record_audit_log(
+            event_type="otp_requested",
+            target_identifier=raw_ident,
+            ip_address=client_ip,
+            detail=f"purpose={purpose}",
+        )
+        existing_profile = get_user_by_login_key(raw_ident)
+        if existing_profile is None:
+            raise HTTPException(
+                status_code=404,
+                detail="No registered user found with this email or username.",
+            )
+        ident = existing_profile["identifier"]
+        channel = "email"
+    else:
+        ident, channel = detect_and_normalize_identifier(payload.identifier, payload.channel)
+        check_otp_rate_limit(ident, client_ip)
+        record_audit_log(
+            event_type="otp_requested",
+            target_identifier=ident,
+            ip_address=client_ip,
+            detail=f"purpose={purpose}",
+        )
+        existing_profile = USER_HASH_TABLE.get(ident) or get_user_by_identifier(ident)
+        if existing_profile is not None:
+            return {
+                "challenge_id": uuid.uuid4().hex,
+                "channel": channel,
+                "masked_target": mask_contact(ident, channel),
+                "expires_in_seconds": 300,
+                "delivery_mode": "smtp_email",
+            }
 
     challenge_id = uuid.uuid4().hex
     otp_code = generate_otp_code()
@@ -910,13 +930,16 @@ def request_auth_otp(payload: OtpRequestPayload, request: Request):
         otp_hash=hash_otp(challenge_id, otp_code),
         expires_at=otp_expiry_iso(ttl_minutes=5),
     )
-    return {
+    resp = {
         "challenge_id": challenge_id,
         "channel": channel,
         "masked_target": mask_contact(ident, channel),
         "expires_in_seconds": 300,
         **delivery,
     }
+    if purpose == "reset":
+        resp["resolved_email"] = ident
+    return resp
 
 
 @app.post("/auth/verify-email-otp")

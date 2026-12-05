@@ -1389,14 +1389,20 @@ def test_security_hardening_controls(monkeypatch):
 
     auth_service.clear_login_failures(u1_name, "testclient")
 
-    # 7. Anti-email-enumeration: unknown reset & duplicate register return generic 200 without sending OTP
+    # 7. Reset OTP clearly rejects unregistered email/username (404), while duplicate register avoids enumeration
     before_count = len(sent_emails)
     enum_reset = client.post(
         "/auth/request-otp",
         json={"identifier": f"nonexistent_{uuid.uuid4().hex[:6]}@example.com", "purpose": "reset"},
     )
-    assert enum_reset.status_code == 200
-    assert "masked_target" in enum_reset.json()
+    assert enum_reset.status_code == 404
+    assert "no registered user found" in enum_reset.json()["detail"].lower()
+    unknown_user_reset = client.post(
+        "/auth/request-otp",
+        json={"identifier": f"nouser_{uuid.uuid4().hex[:6]}", "purpose": "reset"},
+    )
+    assert unknown_user_reset.status_code == 404
+    assert "no registered user found" in unknown_user_reset.json()["detail"].lower()
     enum_reg = client.post(
         "/auth/request-otp",
         json={"identifier": e1, "purpose": "register"},

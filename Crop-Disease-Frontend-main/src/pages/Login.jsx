@@ -69,7 +69,7 @@ export default function Login() {
     try {
       const res = await verifyOtp({
         challenge_id: resetChallenge.challenge_id,
-        identifier: resetEmail,
+        identifier: resetChallenge?.resolved_email || resetEmail,
         otp_code: resetOtpCode.trim(),
         purpose: 'reset',
       })
@@ -97,7 +97,7 @@ export default function Login() {
     setLoading(true)
     try {
       await resetPassword({
-        email: resetEmail,
+        email: resetChallenge?.resolved_email || resetEmail,
         reset_token: resetStageToken,
         new_password: newPassword,
       })
@@ -265,14 +265,14 @@ export default function Login() {
             {forgotStage === 'email' && (
               <form onSubmit={handleRequestResetOtp} className="space-y-3">
                 <label className="block font-bold text-emerald-200">
-                  {t.authIdentifierLabel}
+                  {t.loginUsernameOrEmailLabel}
                 </label>
                 <input
-                  type="email"
+                  type="text"
                   required
                   value={resetEmail}
                   onChange={(e) => setResetEmail(e.target.value)}
-                  placeholder="name@example.com"
+                  placeholder="username or name@example.com"
                   className="w-full rounded-xl border border-emerald-400/30 bg-emerald-900/70 px-3 py-2.5 text-white"
                 />
                 <button
