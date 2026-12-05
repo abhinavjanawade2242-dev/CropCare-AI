@@ -8,10 +8,7 @@ from io import BytesIO
 from pathlib import Path
 
 import numpy as np
-import torch
-import torch.nn as nn
 from PIL import Image, ImageOps
-from torchvision import models, transforms
 
 
 # ============================================================
@@ -38,12 +35,29 @@ REGIONAL_CONFIG_PATH = MODEL_DIR / "regional_model_config.json"
 
 
 # ============================================================
-# DEVICE
+# LAZY PYTORCH LOADER (SKIPPED IN LOW-RAM ONNX MODE)
 # ============================================================
 
-DEVICE = torch.device(
-    "cuda" if torch.cuda.is_available() else "cpu"
-)
+DEVICE = None
+TRANSFORM = None
+
+
+def _get_torch():
+    """Import PyTorch/torchvision lazily so USE_ONNX=1 stays under 512 MiB RAM."""
+    global DEVICE, TRANSFORM
+    import torch
+    import torch.nn as nn
+    from torchvision import models, transforms
+
+    if DEVICE is None:
+        DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if TRANSFORM is None:
+        TRANSFORM = transforms.Compose([
+            transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        ])
+    return torch, nn, models, DEVICE
 
 
 # ============================================================
@@ -64,6 +78,24 @@ IMAGENET_STD = [
     0.224,
     0.225,
 ]
+
+_MEAN_NP = np.array(IMAGENET_MEAN, dtype=np.float32).reshape(1, 1, 3)
+_STD_NP = np.array(IMAGENET_STD, dtype=np.float32).reshape(1, 1, 3)
+
+
+def _preprocess_image_np(original_image: Image.Image) -> np.ndarray:
+    """Resize and normalize RGB leaf image to (1, 3, 224, 224) float32 without PyTorch."""
+    resized = original_image.resize((IMAGE_SIZE, IMAGE_SIZE), resample=Image.Resampling.BILINEAR)
+    arr = np.asarray(resized, dtype=np.float32) / 255.0
+    arr = (arr - _MEAN_NP) / _STD_NP
+    return np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32)
+
+
+def _softmax_np(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
+    scaled = logits.astype(np.float64) / max(1e-6, float(temperature))
+    shifted = scaled - np.max(scaled, axis=1, keepdims=True)
+    exps = np.exp(shifted)
+    return (exps / np.sum(exps, axis=1, keepdims=True)).astype(np.float32)
 
 
 # ============================================================
@@ -151,29 +183,11 @@ def load_model_config():
 # IMAGE PREPROCESSING
 # ============================================================
 
-TRANSFORM = transforms.Compose([
-    transforms.Resize(
-        (IMAGE_SIZE, IMAGE_SIZE)
-    ),
-    transforms.ToTensor(),
-    transforms.Normalize(
-        mean=IMAGENET_MEAN,
-        std=IMAGENET_STD
-    ),
-])
-
-
-# ============================================================
-# MODEL DEFINITION & LOADING
-# ============================================================
-
-model = None
-
-
 def build_resnet18(num_classes: int = NUM_CLASSES):
     """
     Create ResNet18 with configurable output classes.
     """
+    _, nn, models, _ = _get_torch()
     network = models.resnet18(weights=None)
     network.fc = nn.Linear(
         network.fc.in_features,
@@ -183,9 +197,10 @@ def build_resnet18(num_classes: int = NUM_CLASSES):
 
 
 def _load_checkpoint_into(ckpt_path: Path, num_classes: int):
+    torch, nn, _, device = _get_torch()
     checkpoint = torch.load(
         ckpt_path,
-        map_location=DEVICE,
+        map_location=device,
         weights_only=False
     )
 
@@ -206,7 +221,7 @@ def _load_checkpoint_into(ckpt_path: Path, num_classes: int):
         }
         net.load_state_dict(cleaned_state_dict, strict=True)
 
-    net.to(DEVICE)
+    net.to(device)
     net.eval()
     return net
 
@@ -240,9 +255,7 @@ def load_model():
     return model
 
 
-# ============================================================
-# INITIALIZATION (TEMPERATURE SCALING, REGIONAL SPECIALIST & OPTIONAL ONNX)
-# ============================================================
+model = None
 
 TEMPERATURE = 1.0
 ONNX_SESSION = None
@@ -266,10 +279,10 @@ def _load_calibration_temperature(config: dict | None = None) -> float:
         return 1.0
 
 
-def _load_regional_specialist():
-    global REGIONAL_LABEL_MAP, REGIONAL_CONFIG, REGIONAL_PLANT_PARTS, REGIONAL_TEMPERATURE, regional_model
-    if not (REGIONAL_MODEL_PATH.exists() and REGIONAL_LABEL_MAP_PATH.exists()):
-        return
+def _load_regional_metadata() -> bool:
+    global REGIONAL_LABEL_MAP, REGIONAL_CONFIG, REGIONAL_PLANT_PARTS, REGIONAL_TEMPERATURE
+    if not REGIONAL_LABEL_MAP_PATH.exists():
+        return False
     with open(REGIONAL_LABEL_MAP_PATH, "r", encoding="utf-8") as f:
         raw_map = json.load(f)
     REGIONAL_LABEL_MAP = {int(k): v for k, v in raw_map.items()}
@@ -278,6 +291,13 @@ def _load_regional_specialist():
             REGIONAL_CONFIG = json.load(f)
     REGIONAL_PLANT_PARTS = REGIONAL_CONFIG.get("plant_parts", {})
     REGIONAL_TEMPERATURE = _load_calibration_temperature(REGIONAL_CONFIG)
+    return True
+
+
+def _load_regional_specialist():
+    global regional_model
+    if not (REGIONAL_MODEL_PATH.exists() and _load_regional_metadata()):
+        return
     regional_model = _load_checkpoint_into(REGIONAL_MODEL_PATH, len(REGIONAL_LABEL_MAP))
 
 
@@ -289,21 +309,49 @@ def _maybe_load_onnx_session():
     if use_onnx and importlib.util.find_spec("onnxruntime") is not None:
         import onnxruntime as ort
 
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = 1
+        sess_opts.inter_op_num_threads = 1
+        sess_opts.enable_mem_pattern = False
+
         if onnx_path.exists():
-            ONNX_SESSION = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+            ONNX_SESSION = ort.InferenceSession(
+                str(onnx_path),
+                sess_options=sess_opts,
+                providers=["CPUExecutionProvider"],
+            )
             INFERENCE_BACKEND = "onnx"
         if reg_onnx_path.exists():
-            REGIONAL_ONNX_SESSION = ort.InferenceSession(str(reg_onnx_path), providers=["CPUExecutionProvider"])
+            REGIONAL_ONNX_SESSION = ort.InferenceSession(
+                str(reg_onnx_path),
+                sess_options=sess_opts,
+                providers=["CPUExecutionProvider"],
+            )
 
 
 def reload_models():
-    """Reload primary and optional regional models (useful after training completes)."""
+    """
+    Reload primary and optional regional models.
+    When USE_ONNX=1 and ONNX weights exist, skips importing/loading PyTorch checkpoints
+    so memory stays well under 512 MiB (ideal for Render Free Tier).
+    """
     global TEMPERATURE
     load_label_map()
-    load_model()
     TEMPERATURE = _load_calibration_temperature()
-    _load_regional_specialist()
     _maybe_load_onnx_session()
+
+    if ONNX_SESSION is not None:
+        _load_regional_metadata()
+        MODEL_STATUS.update({
+            "prediction_mode": "real",
+            "model_loaded": True,
+            "model_name": "ResNet18",
+            "message": "Real ResNet18 ONNX model loaded cleanly.",
+        })
+        return
+
+    load_model()
+    _load_regional_specialist()
 
 
 try:
@@ -323,7 +371,7 @@ def get_model_status() -> dict:
         "temperature": TEMPERATURE,
         "inference_backend": INFERENCE_BACKEND,
         "plantvillage_classes_count": len(LABEL_MAP),
-        "regional_model_loaded": regional_model is not None,
+        "regional_model_loaded": (regional_model is not None) or (REGIONAL_ONNX_SESSION is not None),
         "regional_classes_count": len(REGIONAL_LABEL_MAP),
         "regional_temperature": REGIONAL_TEMPERATURE,
         "total_classes_count": len(LABEL_MAP) + len(REGIONAL_LABEL_MAP),
@@ -404,6 +452,7 @@ class GradCAM:
         # Global average pooling of gradients
         weights = self.gradients.mean(dim=(2, 3), keepdim=True)
 
+        torch, _, _, _ = _get_torch()
         # Weighted combination of activation maps
         cam = (weights * self.activations).sum(dim=1, keepdim=True)
         cam = torch.relu(cam)
@@ -432,6 +481,48 @@ class GradCAM:
     def remove_hooks(self):
         self.forward_handle.remove()
         self.backward_handle.remove()
+
+
+def _compute_onnx_saliency(
+    ort_sess,
+    input_np: np.ndarray,
+    class_index: int,
+    base_logit: float,
+    target_size: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """
+    Generate normalized [0, 1] lesion saliency map in ONNX-only mode using a
+    batched 4x4 spatial occlusion sensitivity pass without PyTorch.
+    """
+    grid = 4
+    patch = IMAGE_SIZE // grid
+    batch = np.repeat(input_np, grid * grid, axis=0)
+    idx = 0
+    for gy in range(grid):
+        y0, y1 = gy * patch, (gy + 1) * patch
+        for gx in range(grid):
+            x0, x1 = gx * patch, (gx + 1) * patch
+            batch[idx, :, y0:y1, x0:x1] = 0.0
+            idx += 1
+
+    logits = ort_sess.run(None, {"input": batch})[0]
+    drops = np.maximum(0.0, float(base_logit) - logits[:, class_index]).reshape(grid, grid)
+    d_min, d_max = float(drops.min()), float(drops.max())
+    if d_max > d_min:
+        norm_grid = (drops - d_min) / (d_max - d_min)
+    else:
+        norm_grid = np.zeros((grid, grid), dtype=np.float32)
+
+    out_h, out_w = target_size if target_size is not None else (IMAGE_SIZE, IMAGE_SIZE)
+    cam_img = Image.fromarray((norm_grid * 255.0).astype(np.uint8), mode="L").resize(
+        (out_w, out_h),
+        resample=Image.Resampling.BICUBIC,
+    )
+    cam = np.asarray(cam_img, dtype=np.float32) / 255.0
+    c_min, c_max = float(cam.min()), float(cam.max())
+    if c_max > c_min:
+        return (cam - c_min) / (c_max - c_min)
+    return np.zeros_like(cam)
 
 
 # ============================================================
@@ -572,8 +663,8 @@ def estimate_severity(cam: np.ndarray | None, class_key: str) -> tuple[str, floa
 
 
 def evaluate_out_of_distribution(
-    outputs: torch.Tensor,
-    probabilities: torch.Tensor,
+    outputs,
+    probabilities,
     original_image: Image.Image,
     confidence_pct: float,
 ) -> tuple[bool, str]:
@@ -582,10 +673,12 @@ def evaluate_out_of_distribution(
     screens, objects, backgrounds) or out-of-distribution inputs using raw logit
     strength, normalized Shannon entropy, and HSV plant-foliage color coverage.
     """
-    logits = outputs[0].detach().cpu().numpy()
+    logits_arr = outputs.detach().cpu().numpy() if hasattr(outputs, "detach") else np.asarray(outputs)
+    logits = logits_arr[0]
     max_logit = float(logits.max())
 
-    probs = probabilities[0].detach().cpu().numpy()
+    probs_arr = probabilities.detach().cpu().numpy() if hasattr(probabilities, "detach") else np.asarray(probabilities)
+    probs = probs_arr[0]
     num_classes = max(2, len(probs))
     entropy = float(-np.sum(probs * np.log(probs + 1e-12)))
     norm_entropy = entropy / float(np.log(num_classes))
@@ -628,8 +721,9 @@ PV_HINT_KEYWORDS = (
 )
 
 
-def _forward_scope(scope: str, input_tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
-    if scope == "regional" and regional_model is not None:
+def _forward_scope(scope: str, input_np: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    regional_ready = (regional_model is not None) or (REGIONAL_ONNX_SESSION is not None)
+    if scope == "regional" and regional_ready:
         net = regional_model
         ort_sess = REGIONAL_ONNX_SESSION
         temp = REGIONAL_TEMPERATURE
@@ -639,31 +733,34 @@ def _forward_scope(scope: str, input_tensor: torch.Tensor) -> tuple[torch.Tensor
         temp = TEMPERATURE
 
     if ort_sess is not None:
-        ort_logits = ort_sess.run(None, {"input": input_tensor.cpu().numpy()})[0]
-        outputs = torch.from_numpy(ort_logits).to(DEVICE)
+        outputs = ort_sess.run(None, {"input": input_np})[0]
     else:
+        torch, _, _, device = _get_torch()
+        input_tensor = torch.from_numpy(input_np).to(device)
         with torch.no_grad():
-            outputs = net(input_tensor)
+            outputs = net(input_tensor).detach().cpu().numpy()
 
-    raw_probs = torch.softmax(outputs, dim=1)
-    cal_probs = torch.softmax(outputs / temp, dim=1)
+    raw_probs = _softmax_np(outputs, 1.0)
+    cal_probs = _softmax_np(outputs, temp)
     return outputs, raw_probs, cal_probs, temp
 
 
-def _score_scope(scope: str, input_tensor: torch.Tensor, original_image: Image.Image) -> dict:
-    outputs, raw_probs, cal_probs, temp = _forward_scope(scope, input_tensor)
+def _score_scope(scope: str, input_np: np.ndarray, original_image: Image.Image) -> dict:
+    outputs, raw_probs, cal_probs, temp = _forward_scope(scope, input_np)
     label_map = REGIONAL_LABEL_MAP if scope == "regional" else LABEL_MAP
     net = regional_model if scope == "regional" else model
+    ort_sess = REGIONAL_ONNX_SESSION if scope == "regional" else ONNX_SESSION
 
     top_k = min(3, len(label_map))
-    top_probs, top_indices = torch.topk(cal_probs, k=top_k, dim=1)
+    probs_row = cal_probs[0]
+    top_indices = np.argsort(-probs_row)[:top_k]
     top_predictions = [
-        _build_class_payload(int(idx.item()), float(prob.item()) * 100.0, label_map)
-        for prob, idx in zip(top_probs[0], top_indices[0])
+        _build_class_payload(int(idx), float(probs_row[idx]) * 100.0, label_map)
+        for idx in top_indices
     ]
     primary = top_predictions[0]
     class_index = primary["disease_id"]
-    raw_confidence = round(float(raw_probs[0, class_index].item()) * 100.0, 2)
+    raw_confidence = round(float(raw_probs[0, class_index]) * 100.0, 2)
     plant_part = (
         REGIONAL_PLANT_PARTS.get(primary["class_key"], "leaf")
         if scope == "regional"
@@ -676,10 +773,11 @@ def _score_scope(scope: str, input_tensor: torch.Tensor, original_image: Image.I
         original_image,
         primary["confidence"],
     )
-    max_logit = float(outputs[0].detach().cpu().max().item())
+    max_logit = float(outputs[0].max())
     return {
         "scope": scope,
         "net": net,
+        "ort_sess": ort_sess,
         "temp": temp,
         "top_predictions": top_predictions,
         "primary": primary,
@@ -704,7 +802,7 @@ def predict_image(
     """
     global model
 
-    if model is None:
+    if model is None and ONNX_SESSION is None:
         raise RuntimeError("ResNet18 model is not loaded.")
 
     if not LABEL_MAP:
@@ -718,22 +816,23 @@ def predict_image(
     except Exception as error:
         raise ValueError(f"Invalid image: {error}")
 
-    input_tensor = TRANSFORM(original_image).unsqueeze(0).to(DEVICE)
+    input_np = _preprocess_image_np(original_image)
+    regional_ready = (regional_model is not None) or (REGIONAL_ONNX_SESSION is not None)
 
     hint_lower = (crop_hint or "").strip().lower()
     req_scope = (crop_scope or "auto").strip().lower()
 
-    if req_scope == "regional" and regional_model is not None:
-        chosen = _score_scope("regional", input_tensor, original_image)
-    elif req_scope == "plantvillage" or regional_model is None:
-        chosen = _score_scope("plantvillage", input_tensor, original_image)
+    if req_scope == "regional" and regional_ready:
+        chosen = _score_scope("regional", input_np, original_image)
+    elif req_scope == "plantvillage" or not regional_ready:
+        chosen = _score_scope("plantvillage", input_np, original_image)
     elif any(k in hint_lower for k in REGIONAL_HINT_KEYWORDS):
-        chosen = _score_scope("regional", input_tensor, original_image)
+        chosen = _score_scope("regional", input_np, original_image)
     elif any(k in hint_lower for k in PV_HINT_KEYWORDS):
-        chosen = _score_scope("plantvillage", input_tensor, original_image)
+        chosen = _score_scope("plantvillage", input_np, original_image)
     else:
-        pv_res = _score_scope("plantvillage", input_tensor, original_image)
-        reg_res = _score_scope("regional", input_tensor, original_image)
+        pv_res = _score_scope("plantvillage", input_np, original_image)
+        reg_res = _score_scope("regional", input_np, original_image)
         if not pv_res["is_ood"] and reg_res["is_ood"]:
             chosen = pv_res
         elif pv_res["is_ood"] and not reg_res["is_ood"]:
@@ -752,14 +851,26 @@ def predict_image(
     grad_cam = None
 
     try:
-        target_layer = chosen["net"].layer4
-        grad_cam = GradCAM(chosen["net"], target_layer)
-        cam = grad_cam.generate(
-            input_tensor,
-            chosen["class_index"],
-            target_size=(original_image.height, original_image.width),
-        )
-        heatmap_url, heatmap_base64 = generate_and_save_heatmap(original_image, cam)
+        if chosen["net"] is not None:
+            torch, _, _, device = _get_torch()
+            input_tensor = torch.from_numpy(input_np).to(device)
+            target_layer = chosen["net"].layer4
+            grad_cam = GradCAM(chosen["net"], target_layer)
+            cam = grad_cam.generate(
+                input_tensor,
+                chosen["class_index"],
+                target_size=(original_image.height, original_image.width),
+            )
+        elif chosen["ort_sess"] is not None:
+            cam = _compute_onnx_saliency(
+                chosen["ort_sess"],
+                input_np,
+                chosen["class_index"],
+                chosen["max_logit"],
+                target_size=(original_image.height, original_image.width),
+            )
+        if cam is not None:
+            heatmap_url, heatmap_base64 = generate_and_save_heatmap(original_image, cam)
     except Exception as error:
         print(f"Grad-CAM generation failed: {error}")
         heatmap_url = None
