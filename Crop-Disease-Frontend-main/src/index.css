@@ -1,0 +1,130 @@
+@import "tailwindcss";
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background-color: #02120c;
+  color: #ecfdf5;
+  overflow-x: hidden;
+}
+
+#root {
+  position: relative;
+  z-index: 0;
+  margin: 0;
+  min-height: 100%;
+  background-color: transparent;
+  color: #ecfdf5;
+  overflow-x: hidden;
+}
+
+body {
+  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+@keyframes floatSlow {
+  0%, 100% {
+    transform: translate3d(0px, 0px, 0px) scale(1);
+  }
+  50% {
+    transform: translate3d(14px, -18px, 12px) scale(1.06);
+  }
+}
+
+@keyframes skyDrift {
+  0%, 100% {
+    transform: translate3d(-12px, 0px, 0px) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(18px, 10px, 0px) rotate(3deg);
+  }
+}
+
+@keyframes shimmerSweep {
+  0% {
+    transform: translateX(-120%) skewX(-18deg);
+  }
+  100% {
+    transform: translateX(220%) skewX(-18deg);
+  }
+}
+
+.animate-float-slow {
+  animation: floatSlow 9s ease-in-out infinite;
+}
+
+.animate-sky-drift {
+  animation: skyDrift 13s ease-in-out infinite;
+}
+
+.shimmer-card {
+  position: relative;
+  overflow: hidden;
+}
+
+.shimmer-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.14),
+    rgba(52, 211, 153, 0.18),
+    transparent
+  );
+  transform: translateX(-120%) skewX(-18deg);
+  animation: shimmerSweep 6.5s ease-in-out infinite;
+  pointer-events: none;
+}
+
+@media (pointer: fine) {
+  html,
+  body,
+  a,
+  button,
+  label,
+  select,
+  input,
+  textarea,
+  [role="button"] {
+    cursor: none !important;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #02120c;
+}
+
+::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, #10b981, #a3e635);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(180deg, #34d399, #22d3ee);
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+
+  html,
+  body,
+  #root {
+    background: #ffffff !important;
+    color: #111827 !important;
+    cursor: auto !important;
+  }
+}

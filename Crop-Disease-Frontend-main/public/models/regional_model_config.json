@@ -1,0 +1,59 @@
+{
+    "architecture": "resnet18",
+    "leaf_only": true,
+    "num_classes": 12,
+    "input_size": 224,
+    "imagenet_mean": [
+        0.485,
+        0.456,
+        0.406
+    ],
+    "imagenet_std": [
+        0.229,
+        0.224,
+        0.225
+    ],
+    "gradcam_target_layer": "layer4",
+    "best_val_accuracy": 89.91,
+    "per_crop_val_accuracy": {
+        "Paddy": 86.75,
+        "Coconut": 100.0,
+        "Arecanut": 97.14
+    },
+    "plant_parts": {
+        "Paddy___Bacterial_Leaf_Blight": "leaf",
+        "Paddy___Bacterial_Leaf_Streak": "leaf",
+        "Paddy___Blast": "leaf",
+        "Paddy___Brown_Spot": "leaf",
+        "Paddy___Downy_Mildew": "leaf",
+        "Paddy___Hispa": "leaf",
+        "Paddy___Healthy": "leaf",
+        "Paddy___Tungro": "leaf",
+        "Coconut___Gray_Leaf_Spot": "leaf",
+        "Coconut___Leaf_Rot": "leaf",
+        "Arecanut___Healthy_Leaf": "leaf",
+        "Arecanut___Yellow_Leaf_Disease": "leaf"
+    },
+    "unique_groups_per_class": {
+        "Paddy___Bacterial_Leaf_Blight": 479,
+        "Paddy___Bacterial_Leaf_Streak": 380,
+        "Paddy___Blast": 1738,
+        "Paddy___Brown_Spot": 965,
+        "Paddy___Downy_Mildew": 620,
+        "Paddy___Hispa": 1594,
+        "Paddy___Healthy": 1764,
+        "Paddy___Tungro": 1088,
+        "Coconut___Gray_Leaf_Spot": 2132,
+        "Coconut___Leaf_Rot": 1671,
+        "Arecanut___Healthy_Leaf": 60,
+        "Arecanut___Yellow_Leaf_Disease": 16
+    },
+    "single_source_classes": [],
+    "calibration": {
+        "method": "temperature_scaling",
+        "temperature": 1.2025,
+        "ece_before": 0.029243,
+        "ece_after": 0.018112,
+        "val_samples": 535
+    }
+}

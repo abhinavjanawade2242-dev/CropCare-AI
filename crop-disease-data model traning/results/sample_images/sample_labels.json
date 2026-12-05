@@ -1,0 +1,62 @@
+[
+    {
+        "sample_id": 1,
+        "image": "sample_01.jpg",
+        "expected_label": "Corn_(maize)___Cercospora_leaf_spot Gray_leaf_spot",
+        "source": "C:\\PlantDiseaseProject\\data\\PlantVillage\\val\\Corn_(maize)___Cercospora_leaf_spot Gray_leaf_spot\\ade34619-beab-41f6-8cb4-60b336be1cb6___RS_GLSp 7294.JPG"
+    },
+    {
+        "sample_id": 2,
+        "image": "sample_02.jpg",
+        "expected_label": "Apple___Black_rot",
+        "source": "C:\\PlantDiseaseProject\\data\\PlantVillage\\val\\Apple___Black_rot\\1a899717-5445-4d2b-8035-91bc47780504___JR_FrgE.S 8806.JPG"
+    },
+    {
+        "sample_id": 3,
+        "image": "sample_03.jpg",
+        "expected_label": "Peach___healthy",
+        "source": "C:\\PlantDiseaseProject\\data\\PlantVillage\\val\\Peach___healthy\\b7e10988-36af-4eb5-a5dd-b512dbc4ff59___Rutg._HL 2462.JPG"
+    },
+    {
+        "sample_id": 4,
+        "image": "sample_04.jpg",
+        "expected_label": "Orange___Haunglongbing_(Citrus_greening)",
+        "source": "C:\\PlantDiseaseProject\\data\\PlantVillage\\val\\Orange___Haunglongbing_(Citrus_greening)\\10be3cb8-c9ef-4fb5-bafd-9b1b5c326226___UF.Citrus_HLB_Lab 0731.JPG"
+    },
+    {
+        "sample_id": 5,
+        "image": "sample_05.jpg",
+        "expected_label": "Grape___healthy",
+        "source": "C:\\PlantDiseaseProject\\data\\PlantVillage\\val\\Grape___healthy\\0cd6cdbd-1674-4abb-b734-756da4994cd0___Mt.N.V_HL 6052.JPG"
+    },
+    {
+        "sample_id": 6,
+        "image": "sample_06.jpg",
+        "expected_label": "Corn_(maize)___Common_rust_",
+        "source": "C:\\PlantDiseaseProject\\data\\PlantVillage\\val\\Corn_(maize)___Common_rust_\\RS_Rust 1680.JPG"
+    },
+    {
+        "sample_id": 7,
+        "image": "sample_07.jpg",
+        "expected_label": "Cherry_(including_sour)___healthy",
+        "source": "C:\\PlantDiseaseProject\\data\\PlantVillage\\val\\Cherry_(including_sour)___healthy\\4e8ba6af-7f3a-4a1a-9209-20bf45c8ea18___JR_HL 3989.JPG"
+    },
+    {
+        "sample_id": 8,
+        "image": "sample_08.jpg",
+        "expected_label": "Potato___Late_blight",
+        "source": "C:\\PlantDiseaseProject\\data\\PlantVillage\\val\\Potato___Late_blight\\489107b2-13f2-401b-b931-39ca7fd4be2b___RS_LB 2665.JPG"
+    },
+    {
+        "sample_id": 9,
+        "image": "sample_09.jpg",
+        "expected_label": "Raspberry___healthy",
+        "source": "C:\\PlantDiseaseProject\\data\\PlantVillage\\val\\Raspberry___healthy\\da0491a0-9b8d-4b46-9430-472cdc477b0d___Mary_HL 6220.JPG"
+    },
+    {
+        "sample_id": 10,
+        "image": "sample_10.jpg",
+        "expected_label": "Tomato___Bacterial_spot",
+        "source": "C:\\PlantDiseaseProject\\data\\PlantVillage\\val\\Tomato___Bacterial_spot\\b6e70a9c-f9c1-457c-826a-81749c540fe5___GCREC_Bact.Sp 5581.JPG"
+    }
+]

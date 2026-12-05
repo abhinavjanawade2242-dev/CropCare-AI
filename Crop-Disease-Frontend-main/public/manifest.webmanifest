@@ -1,0 +1,57 @@
+{
+  "id": "/",
+  "name": "CropCare AI - Leaf Disease Diagnosis",
+  "short_name": "CropCare AI",
+  "description": "Offline-capable crop leaf disease diagnosis, Grad-CAM explainability, and treatment guide for farmers & agronomists.",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#02120c",
+  "theme_color": "#10b981",
+  "categories": ["agriculture", "utilities", "productivity"],
+  "icons": [
+    {
+      "src": "/logo-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/logo-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/logo-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Scan Leaf",
+      "short_name": "Scan",
+      "description": "Open AI crop leaf camera & image detector",
+      "url": "/detect",
+      "icons": [{ "src": "/logo-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Disease Library",
+      "short_name": "Library",
+      "description": "Browse 50 plant diseases & treatments offline",
+      "url": "/library",
+      "icons": [{ "src": "/logo-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Scan History",
+      "short_name": "History",
+      "description": "Review saved field scans and recovery timelines",
+      "url": "/history",
+      "icons": [{ "src": "/logo-192.png", "sizes": "192x192" }]
+    }
+  ]
+}

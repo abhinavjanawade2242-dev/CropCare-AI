@@ -1,0 +1,20 @@
+{
+    "best_val_accuracy": 89.91,
+    "per_crop_val_accuracy": {
+        "Paddy": 86.75,
+        "Coconut": 100.0,
+        "Arecanut": 97.14
+    },
+    "num_classes": 12,
+    "train_samples": 1764,
+    "val_samples": 535,
+    "single_source_classes": [],
+    "calibration": {
+        "method": "temperature_scaling",
+        "temperature": 1.2025,
+        "ece_before": 0.029243,
+        "ece_after": 0.018112,
+        "val_samples": 535
+    },
+    "elapsed_sec": 420.0
+}

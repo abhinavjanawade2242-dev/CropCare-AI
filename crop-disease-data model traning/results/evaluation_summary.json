@@ -1,0 +1,8 @@
+{
+    "model": "ResNet18",
+    "framework": "PyTorch",
+    "num_classes": 38,
+    "validation_images": 10861,
+    "overall_accuracy": 0.9918055427677009,
+    "overall_accuracy_percent": 99.1805542767701
+}
