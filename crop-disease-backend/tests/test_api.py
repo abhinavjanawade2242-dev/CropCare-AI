@@ -1509,3 +1509,80 @@ def test_https_email_otp_delivery_brevo_and_resend(monkeypatch):
     assert res_resend == {"delivery_mode": "resend_https"}
     assert calls[-1]["url"] == "https://api.resend.com/emails"
     assert "654321" in calls[-1]["json"]["text"]
+
+
+def test_postgres_database_url_sql_adapter(monkeypatch):
+    import sys
+    import types
+    import app.database as db
+
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@ep-demo.neon.tech/neondb?sslmode=require")
+    assert db._resolve_postgres_dsn().startswith("postgresql://user:pass@")
+
+    ddl_sql, wants_id = db._adapt_sql_for_pg(
+        "CREATE TABLE IF NOT EXISTS scans (id INTEGER PRIMARY KEY AUTOINCREMENT, score REAL)"
+    )
+    assert "BIGSERIAL PRIMARY KEY" in ddl_sql
+    assert "DOUBLE PRECISION" in ddl_sql
+    assert wants_id is False
+
+    pragma_sql, wants_id = db._adapt_sql_for_pg("PRAGMA table_info(users)")
+    assert "information_schema.columns" in pragma_sql
+    assert "table_name = 'users'" in pragma_sql
+    assert wants_id is False
+
+    ins_sql, wants_id = db._adapt_sql_for_pg(
+        "INSERT INTO users (identifier, notes) VALUES (?, '?')"
+    )
+    assert ins_sql.endswith("RETURNING id")
+    assert "VALUES (%s, '?')" in ins_sql
+    assert wants_id is True
+
+    ignore_sql, wants_id = db._adapt_sql_for_pg(
+        "INSERT OR IGNORE INTO agronomist_registry (license_id) VALUES (?)"
+    )
+    assert "ON CONFLICT DO NOTHING" in ignore_sql
+    assert "INSERT OR IGNORE" not in ignore_sql
+    assert wants_id is False
+
+    row = db._PgRow({"total": 7, "crop": "Tomato"})
+    assert row["total"] == 7
+    assert row[0] == 7
+    assert dict(row) == {"total": 7, "crop": "Tomato"}
+
+    executed = []
+
+    class _FakeCur:
+        rowcount = 1
+
+        def fetchone(self):
+            return {"id": 42}
+
+        def fetchall(self):
+            return [{"id": 42}]
+
+    class _FakePgConn:
+        def execute(self, sql, params):
+            executed.append((sql, params))
+            return _FakeCur()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    fake_psycopg = types.ModuleType("psycopg")
+    fake_psycopg.connect = lambda dsn, row_factory=None: _FakePgConn()
+    fake_rows = types.ModuleType("psycopg.rows")
+    fake_rows.dict_row = object()
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+    monkeypatch.setitem(sys.modules, "psycopg.rows", fake_rows)
+
+    with db._get_connection() as conn:
+        cur = conn.execute("INSERT INTO scans (class_key, is_ood) VALUES (?, ?)", ("Tomato___Early_blight", False))
+        assert cur.lastrowid == 42
+    assert executed[-1][1] == ("Tomato___Early_blight", 0)

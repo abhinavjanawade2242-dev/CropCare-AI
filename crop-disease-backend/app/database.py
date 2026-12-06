@@ -1,4 +1,5 @@
 import os
+import re
 import sqlite3
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -11,16 +12,176 @@ DEFAULT_DB_PATH = BASE_DIR / "data" / "scans.db"
 DB_PATH = Path(os.getenv("SCAN_DB_PATH", str(DEFAULT_DB_PATH)))
 
 _DB_LOCK = Lock()
+_PG_AUTOINC_TABLES = {
+    "users",
+    "agronomist_registry",
+    "audit_logs",
+    "auth_rate_limits",
+    "scans",
+    "farms",
+    "spray_logs",
+    "consultations",
+}
 
 
-def _get_connection() -> sqlite3.Connection:
+def _resolve_postgres_dsn() -> str:
+    raw = (os.getenv("DATABASE_URL") or "").strip()
+    if raw.startswith("postgres://"):
+        return "postgresql://" + raw[len("postgres://") :]
+    if raw.startswith("postgresql://"):
+        return raw
+    return ""
+
+
+class _PgRow(dict):
+    """Dict-like row also supporting integer positional access (`row[0]`) like sqlite3.Row."""
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+def _replace_qmarks_with_percent_s(sql: str) -> str:
+    out: list[str] = []
+    in_single = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_single and i + 1 < n and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == "?" and not in_single:
+            out.append("%s")
+        elif ch == "%" and not in_single:
+            out.append("%%")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _adapt_sql_for_pg(sql: str) -> tuple[str, bool]:
+    """Translate sqlite3-style SQL/DDL statements cleanly for PostgreSQL."""
+    stripped = sql.strip()
+    pragma_match = re.match(r"^PRAGMA\s+table_info\(\s*([A-Za-z0-9_]+)\s*\)$", stripped, re.IGNORECASE)
+    if pragma_match:
+        tbl = pragma_match.group(1).lower()
+        return (
+            "SELECT column_name AS name FROM information_schema.columns "
+            f"WHERE table_schema = current_schema() AND table_name = '{tbl}'",
+            False,
+        )
+
+    adapted = re.sub(
+        r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b",
+        "BIGSERIAL PRIMARY KEY",
+        sql,
+        flags=re.IGNORECASE,
+    )
+    adapted = re.sub(r"\bREAL\b", "DOUBLE PRECISION", adapted, flags=re.IGNORECASE)
+    adapted = re.sub(
+        r"INSERT\s+OR\s+IGNORE\s+INTO\s+([A-Za-z0-9_]+)",
+        r"INSERT INTO \1",
+        adapted,
+        flags=re.IGNORECASE,
+    )
+    if re.search(r"\bINSERT\s+OR\s+IGNORE\b", sql, flags=re.IGNORECASE):
+        adapted = adapted.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+
+    adapted = _replace_qmarks_with_percent_s(adapted)
+
+    wants_lastrowid = False
+    ins_match = re.match(r"^\s*INSERT\s+INTO\s+([A-Za-z0-9_]+)\b", adapted, re.IGNORECASE)
+    if ins_match:
+        tbl = ins_match.group(1).lower()
+        if (
+            tbl in _PG_AUTOINC_TABLES
+            and "ON CONFLICT" not in adapted.upper()
+            and "RETURNING" not in adapted.upper()
+        ):
+            adapted = adapted.rstrip().rstrip(";") + " RETURNING id"
+            wants_lastrowid = True
+
+    return adapted, wants_lastrowid
+
+
+class _PgCursorWrapper:
+    def __init__(self, cur, wants_lastrowid: bool = False):
+        self._cur = cur
+        self.lastrowid = None
+        if wants_lastrowid:
+            row = self._cur.fetchone()
+            if row:
+                self.lastrowid = row["id"] if isinstance(row, dict) else row[0]
+
+    @property
+    def rowcount(self) -> int:
+        return self._cur.rowcount
+
+    def fetchone(self):
+        row = self._cur.fetchone()
+        return _PgRow(row) if row is not None and not isinstance(row, _PgRow) else row
+
+    def fetchall(self):
+        return [_PgRow(r) if not isinstance(r, _PgRow) else r for r in self._cur.fetchall()]
+
+
+class _PgConnectionWrapper:
+    def __init__(self, dsn: str):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        self._conn = psycopg.connect(dsn, row_factory=dict_row)
+
+    def execute(self, sql: str, params=()):
+        adapted, wants_lastrowid = _adapt_sql_for_pg(sql)
+        safe_params = tuple(
+            int(p) if isinstance(p, bool) else p
+            for p in (params if params is not None else ())
+        )
+        cur = self._conn.execute(adapted, safe_params)
+        return _PgCursorWrapper(cur, wants_lastrowid=wants_lastrowid)
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            if exc_type is not None:
+                self._conn.rollback()
+            else:
+                self._conn.commit()
+        finally:
+            self._conn.close()
+        return False
+
+
+def _get_connection():
+    dsn = _resolve_postgres_dsn()
+    if dsn:
+        return _PgConnectionWrapper(dsn)
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+def _ensure_column(conn, table: str, column: str, ddl: str) -> None:
     cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     if column not in cols:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
@@ -1351,7 +1512,7 @@ def get_analytics_summary() -> dict:
                 SELECT class_key, disease_name, COUNT(*) AS count
                 FROM scans
                 WHERE is_ood = 0
-                GROUP BY class_key
+                GROUP BY class_key, disease_name
                 ORDER BY count DESC
                 LIMIT 5
                 """
