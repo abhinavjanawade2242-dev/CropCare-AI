@@ -641,6 +641,7 @@ def test_auth_rbac_reminders_triage_and_feedback_export(monkeypatch):
     assert "SMS" in sms_reject.json()["detail"]
 
     # Unconfigured WhatsApp returns 503 cleanly (never falls back to SMS or exposes OTP)
+    monkeypatch.delenv("WHAPI_API_TOKEN", raising=False)
     monkeypatch.delenv("WHATSAPP_PHONE_NUMBER_ID", raising=False)
     monkeypatch.delenv("WHATSAPP_ACCESS_TOKEN", raising=False)
     monkeypatch.delenv("TWILIO_ACCOUNT_SID", raising=False)
@@ -1699,6 +1700,7 @@ def test_mobile_whatsapp_otp_registration_login_and_reset(monkeypatch):
     assert login_bare.status_code == 200
 
     # 2. Password reset via Twilio WhatsApp fallback
+    monkeypatch.delenv("WHAPI_API_TOKEN", raising=False)
     monkeypatch.delenv("WHATSAPP_PHONE_NUMBER_ID", raising=False)
     monkeypatch.delenv("WHATSAPP_ACCESS_TOKEN", raising=False)
     monkeypatch.delenv("WHATSAPP_TEMPLATE_NAME", raising=False)
@@ -1750,3 +1752,24 @@ def test_mobile_whatsapp_otp_registration_login_and_reset(monkeypatch):
         json={"identifier": e164_mobile, "password": "NewPassWord456!"},
     )
     assert login_new.status_code == 200
+
+    # 3. Whapi.Cloud QR-linked WhatsApp gateway fallback
+    monkeypatch.delenv("TWILIO_ACCOUNT_SID", raising=False)
+    monkeypatch.delenv("TWILIO_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("TWILIO_WHATSAPP_FROM", raising=False)
+    monkeypatch.setenv("WHAPI_API_TOKEN", "whapi-test-token")
+
+    whapi_mobile = f"97{suffix}"
+    whapi_req = client.post(
+        "/auth/request-otp",
+        json={"identifier": whapi_mobile, "channel": "whatsapp", "purpose": "register"},
+    )
+    assert whapi_req.status_code == 200
+    whapi_data = whapi_req.json()
+    assert whapi_data["channel"] == "whatsapp"
+    assert whapi_data["delivery_mode"] == "whatsapp_whapi"
+    assert "gate.whapi.cloud/messages/text" in captured_calls[2]["url"]
+    assert captured_calls[2]["headers"]["Authorization"] == "Bearer whapi-test-token"
+    assert captured_calls[2]["json"]["to"] == f"91{whapi_mobile}"
+    m_whapi = re.search(r"\b(\d{6})\b", captured_calls[2]["json"]["body"])
+    assert m_whapi is not None

@@ -679,8 +679,8 @@ def otp_expiry_iso(ttl_minutes: int = 5) -> str:
 
 def _deliver_whatsapp_otp(phone_e164: str, otp_code: str, purpose: str) -> dict:
     """
-    Dispatches a 6-digit OTP strictly via WhatsApp (Meta WhatsApp Cloud API or Twilio WhatsApp).
-    SMS is intentionally not supported.
+    Dispatches a 6-digit OTP strictly via WhatsApp (Meta WhatsApp Cloud API,
+    Twilio WhatsApp, or Whapi.Cloud). SMS is intentionally not supported.
     """
     message_text = (
         f"Your CropCare AI verification OTP ({purpose}) is: {otp_code}\n\n"
@@ -793,11 +793,46 @@ def _deliver_whatsapp_otp(phone_e164: str, otp_code: str, purpose: str) -> dict:
                 ),
             )
 
+    whapi_token = os.getenv("WHAPI_API_TOKEN", "").strip()
+    if whapi_token:
+        whapi_base = (os.getenv("WHAPI_BASE_URL", "https://gate.whapi.cloud").strip() or "https://gate.whapi.cloud").rstrip("/")
+        to_digits = phone_e164.lstrip("+")
+        try:
+            resp = httpx.post(
+                f"{whapi_base}/messages/text",
+                headers={
+                    "Authorization": f"Bearer {whapi_token}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "to": to_digits,
+                    "body": message_text,
+                    "no_link_preview": True,
+                },
+                timeout=12.0,
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:250]}")
+            logger.info(
+                "OTP dispatched via Whapi.Cloud to %s",
+                mask_contact(phone_e164, "whatsapp"),
+            )
+            return {"delivery_mode": "whatsapp_whapi"}
+        except Exception as exc:
+            logger.error("Whapi.Cloud WhatsApp OTP delivery failed: %s", exc)
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    f"Whapi.Cloud WhatsApp delivery failed ({exc}). "
+                    "Check WHAPI_API_TOKEN and ensure your WhatsApp channel QR is connected."
+                ),
+            )
+
     raise HTTPException(
         status_code=503,
         detail=(
-            "WhatsApp OTP service is not configured. Set Meta Cloud API "
-            "(WHATSAPP_PHONE_NUMBER_ID + WHATSAPP_ACCESS_TOKEN) or Twilio WhatsApp "
+            "WhatsApp OTP service is not configured. Set WHAPI_API_TOKEN (Whapi.Cloud), "
+            "Meta Cloud API (WHATSAPP_PHONE_NUMBER_ID + WHATSAPP_ACCESS_TOKEN), or Twilio WhatsApp "
             "(TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN + TWILIO_WHATSAPP_FROM). SMS is disabled."
         ),
     )
