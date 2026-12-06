@@ -903,7 +903,7 @@ def request_auth_otp(payload: OtpRequestPayload, request: Request):
         existing_profile = get_user_by_login_key(raw_ident)
         if existing_profile is None and phone_cand:
             existing_profile = get_user_by_login_key(phone_cand)
-        if existing_profile is None:
+        if existing_profile is None or (existing_profile.get("role") or "").strip().lower() == "admin":
             raise HTTPException(
                 status_code=404,
                 detail="No registered user found with this email, mobile number, or username.",
@@ -959,6 +959,13 @@ def verify_email_otp(payload: OtpVerifyPayload):
     purpose = (payload.purpose or "register").strip().lower()
     if purpose not in ("register", "reset"):
         raise HTTPException(status_code=400, detail="Invalid verification purpose.")
+    if purpose == "reset":
+        target = get_user_by_identifier(ident)
+        if target is None or (target.get("role") or "").strip().lower() == "admin":
+            raise HTTPException(
+                status_code=404,
+                detail="No registered user found with this email, mobile number, or username.",
+            )
 
     ok, otp_msg = verify_and_consume_otp_challenge(
         challenge_id=payload.challenge_id,
@@ -1168,6 +1175,9 @@ def logout_account(
 @app.post("/auth/reset-password")
 def reset_password(payload: PasswordResetPayload, request: Request, response: Response):
     ident, _ = detect_and_normalize_identifier(payload.email, "auto")
+    target = get_user_by_identifier(ident)
+    if target is None or (target.get("role") or "").strip().lower() == "admin":
+        raise HTTPException(status_code=404, detail="Registered account not found.")
     if not verify_otp_stage_token(payload.reset_token, ident, "reset"):
         raise HTTPException(
             status_code=403,

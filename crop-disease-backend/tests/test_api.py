@@ -1417,6 +1417,16 @@ def test_security_hardening_controls(monkeypatch):
     )
     assert unknown_user_reset.status_code == 404
     assert "no registered user found" in unknown_user_reset.json()["detail"].lower()
+
+    # Admin accounts must never receive Forgot Password OTPs (appear as non-existent 404)
+    for admin_probe in ("admin", "Admin"):
+        admin_reset = client.post(
+            "/auth/request-otp",
+            json={"identifier": admin_probe, "purpose": "reset"},
+        )
+        assert admin_reset.status_code == 404
+        assert "no registered user found" in admin_reset.json()["detail"].lower()
+    assert len(sent_emails) == before_count
     enum_reg = client.post(
         "/auth/request-otp",
         json={"identifier": e1, "purpose": "register"},
