@@ -793,7 +793,8 @@ def _deliver_whatsapp_otp(phone_e164: str, otp_code: str, purpose: str) -> dict:
                 ),
             )
 
-    whapi_token = os.getenv("WHAPI_API_TOKEN", "").strip()
+    raw_whapi_token = os.getenv("WHAPI_API_TOKEN", "").strip().strip('"').strip("'")
+    whapi_token = re.sub(r"^Bearer\s+", "", raw_whapi_token, flags=re.IGNORECASE).strip()
     if whapi_token:
         whapi_base = (os.getenv("WHAPI_BASE_URL", "https://gate.whapi.cloud").strip() or "https://gate.whapi.cloud").rstrip("/")
         to_digits = phone_e164.lstrip("+")
@@ -807,9 +808,8 @@ def _deliver_whatsapp_otp(phone_e164: str, otp_code: str, purpose: str) -> dict:
                 json={
                     "to": to_digits,
                     "body": message_text,
-                    "no_link_preview": True,
                 },
-                timeout=12.0,
+                timeout=httpx.Timeout(55.0, connect=10.0),
             )
             if resp.status_code >= 400:
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:250]}")
@@ -818,13 +818,22 @@ def _deliver_whatsapp_otp(phone_e164: str, otp_code: str, purpose: str) -> dict:
                 mask_contact(phone_e164, "whatsapp"),
             )
             return {"delivery_mode": "whatsapp_whapi"}
+        except httpx.TimeoutException as exc:
+            logger.error("Whapi.Cloud WhatsApp OTP timed out: %s", exc)
+            raise HTTPException(
+                status_code=504,
+                detail=(
+                    "Whapi.Cloud timed out waiting for WhatsApp. Check your Whapi Dashboard channel status "
+                    "(must be AUTH / Connected, re-scan QR if INIT or SYNC_ERROR), keep internet active on the linked phone, and retry."
+                ),
+            )
         except Exception as exc:
             logger.error("Whapi.Cloud WhatsApp OTP delivery failed: %s", exc)
             raise HTTPException(
                 status_code=502,
                 detail=(
                     f"Whapi.Cloud WhatsApp delivery failed ({exc}). "
-                    "Check WHAPI_API_TOKEN and ensure your WhatsApp channel QR is connected."
+                    "Check WHAPI_API_TOKEN and ensure your WhatsApp channel QR is connected (AUTH status)."
                 ),
             )
 
