@@ -1783,3 +1783,41 @@ def test_mobile_whatsapp_otp_registration_login_and_reset(monkeypatch):
     assert captured_calls[2]["json"]["to"] == f"91{whapi_mobile}"
     m_whapi = re.search(r"\b(\d{6})\b", captured_calls[2]["json"]["body"])
     assert m_whapi is not None
+
+
+def test_credential_document_stego_and_pdf_sanitization(tmp_path):
+    from fastapi import HTTPException
+    from PIL.PngImagePlugin import PngInfo
+    import pytest
+    from app.auth_service import verify_and_save_expert_document
+
+    # 1. PNG with hidden text chunk metadata + EOF trailing stego payload
+    img = Image.new("RGB", (120, 80), color=(40, 120, 60))
+    png_meta = PngInfo()
+    png_meta.add_text("Comment", "HIDDEN_STEGO_CHUNK")
+    buf = BytesIO()
+    img.save(buf, format="PNG", pnginfo=png_meta)
+    stego_png = buf.getvalue() + b"STEGO_SECRET_PAYLOAD_EOF"
+
+    saved_name, _ = verify_and_save_expert_document(
+        stego_png,
+        "degree.png",
+        "image/png",
+        tmp_path,
+    )
+    assert saved_name.endswith(".jpg")
+    persisted = (tmp_path / saved_name).read_bytes()
+    assert persisted.startswith(b"\xff\xd8\xff")
+    assert b"STEGO_SECRET_PAYLOAD_EOF" not in persisted
+    assert b"HIDDEN_STEGO_CHUNK" not in persisted
+
+    # 2. PDF with embedded JavaScript / attachment must be rejected
+    bad_pdf = b"%PDF-1.4\n1 0 obj\n<< /JavaScript (alert(1)) >>\nendobj\n%%EOF"
+    with pytest.raises(HTTPException) as exc_js:
+        verify_and_save_expert_document(bad_pdf, "evil.pdf", "application/pdf", tmp_path)
+    assert exc_js.value.status_code == 400
+
+    # 3. MIME / magic-byte mismatch rejected
+    with pytest.raises(HTTPException) as exc_mime:
+        verify_and_save_expert_document(stego_png, "fake.jpg", "image/jpeg", tmp_path)
+    assert exc_mime.value.status_code == 400

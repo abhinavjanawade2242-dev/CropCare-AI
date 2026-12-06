@@ -595,26 +595,56 @@ def verify_and_save_expert_document(
         raise HTTPException(status_code=413, detail="Credential document exceeds 5 MB limit.")
 
     allowed_mime = {"application/pdf", "image/jpeg", "image/png"}
-    if (content_type or "").lower() not in allowed_mime:
+    clean_mime = (content_type or "").lower()
+    if clean_mime not in allowed_mime:
         raise HTTPException(
             status_code=415,
             detail="Upload credential proof in PDF, JPG, or PNG format.",
         )
 
-    is_pdf = file_bytes.startswith(b"%PDF")
-    is_jpg = file_bytes.startswith(b"\xff\xd8\xff")
-    is_png = file_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    is_pdf = file_bytes.startswith(b"%PDF") and clean_mime == "application/pdf"
+    is_jpg = file_bytes.startswith(b"\xff\xd8\xff") and clean_mime == "image/jpeg"
+    is_png = file_bytes.startswith(b"\x89PNG\r\n\x1a\n") and clean_mime == "image/png"
     if not (is_pdf or is_jpg or is_png):
         raise HTTPException(
             status_code=400,
-            detail="Invalid credential document signature; must be a genuine PDF, JPG, or PNG file.",
+            detail="Invalid credential document signature; must match declared PDF, JPG, or PNG format.",
         )
 
-    ext = ".pdf" if is_pdf else ".png" if is_png else ".jpg"
+    if is_pdf:
+        if re.search(rb"/(JavaScript|JS|Launch|EmbeddedFile|OpenAction)\b", file_bytes):
+            raise HTTPException(
+                status_code=400,
+                detail="Credential PDF contains disallowed embedded scripts or attachments.",
+            )
+        persist_bytes = file_bytes
+        ext = ".pdf"
+    else:
+        from io import BytesIO
+        from PIL import Image, ImageOps, UnidentifiedImageError
+
+        try:
+            Image.MAX_IMAGE_PIXELS = 25_000_000
+            probe = Image.open(BytesIO(file_bytes))
+            probe.verify()
+            opened = ImageOps.exif_transpose(Image.open(BytesIO(file_bytes))).convert("RGB")
+            clean_img = Image.new("RGB", opened.size)
+            clean_img.paste(opened)
+            clean_img.thumbnail((2048, 2048))
+            buf = BytesIO()
+            clean_img.save(buf, format="JPEG", quality=90, exif=b"")
+            persist_bytes = buf.getvalue()
+        except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded credential image is corrupt or exceeds pixel limits.",
+            )
+        ext = ".jpg"
+
     credentials_dir.mkdir(parents=True, exist_ok=True)
     safe_name = f"cred_{uuid.uuid4().hex[:12]}{ext}"
-    (credentials_dir / safe_name).write_bytes(file_bytes)
-    sha = hashlib.sha256(file_bytes).hexdigest()
+    (credentials_dir / safe_name).write_bytes(persist_bytes)
+    sha = hashlib.sha256(persist_bytes).hexdigest()
     return safe_name, sha
 
 
