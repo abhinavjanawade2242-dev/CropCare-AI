@@ -1474,3 +1474,38 @@ def test_security_hardening_controls(monkeypatch):
         _conn.execute("DELETE FROM users WHERE LOWER(identifier) IN (?, ?)", (e1.lower(), e2.lower()))
         _conn.execute("DELETE FROM auth_rate_limits")
         _conn.commit()
+
+
+def test_https_email_otp_delivery_brevo_and_resend(monkeypatch):
+    import httpx
+    import app.auth_service as auth_service
+
+    monkeypatch.setattr(auth_service, "_load_dotenv_file", lambda: None)
+    monkeypatch.setenv("SMTP_FROM", "cropcare@example.com")
+    monkeypatch.delenv("BREVO_API_KEY", raising=False)
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+
+    calls = []
+
+    class _FakeResp:
+        status_code = 201
+        text = '{"messageId":"ok"}'
+
+    def _fake_post(url, headers=None, json=None, timeout=10.0):
+        calls.append({"url": url, "headers": headers, "json": json})
+        return _FakeResp()
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+
+    monkeypatch.setenv("BREVO_API_KEY", "xkeysib-test")
+    res_brevo = auth_service.deliver_otp("farmer@example.com", "email", "123456", "register")
+    assert res_brevo == {"delivery_mode": "brevo_https"}
+    assert calls[-1]["url"] == "https://api.brevo.com/v3/smtp/email"
+    assert "123456" in calls[-1]["json"]["textContent"]
+
+    monkeypatch.delenv("BREVO_API_KEY", raising=False)
+    monkeypatch.setenv("RESEND_API_KEY", "re_test")
+    res_resend = auth_service.deliver_otp("farmer@example.com", "email", "654321", "reset")
+    assert res_resend == {"delivery_mode": "resend_https"}
+    assert calls[-1]["url"] == "https://api.resend.com/emails"
+    assert "654321" in calls[-1]["json"]["text"]

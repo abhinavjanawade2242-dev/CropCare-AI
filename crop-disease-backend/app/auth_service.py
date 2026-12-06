@@ -16,6 +16,7 @@ from typing import Optional
 import uuid
 
 from fastapi import Header, HTTPException, Request, Response
+import httpx
 
 from app.database import (
     clear_rate_limit_bucket,
@@ -631,13 +632,76 @@ def otp_expiry_iso(ttl_minutes: int = 5) -> str:
 
 def deliver_otp(identifier: str, channel: str, otp_code: str, purpose: str) -> dict:
     """
-    Dispatches 6-digit OTP strictly to the user's configured Email address via SMTP.
-    Never echoes or exposes raw OTP codes in HTTP responses or UI.
+    Dispatches 6-digit OTP to the user's configured Email address.
+    Uses HTTPS email APIs (Brevo / Resend over port 443, compatible with Render Free)
+    when configured, or falls back to standard SMTP. Never exposes raw OTP in responses.
     """
     _load_dotenv_file()
 
     if channel != "email":
         raise HTTPException(status_code=400, detail="Only email OTP verification is supported.")
+
+    subject = f"CropCare AI Verification OTP ({purpose.title()})"
+    body_text = (
+        f"Your CropCare AI 6-digit verification OTP is: {otp_code}\n\n"
+        f"Valid for 5 minutes. Do not share this code with anyone."
+    )
+    sender_email = (
+        os.getenv("SMTP_FROM", "").strip()
+        or os.getenv("SMTP_USER", "").strip()
+        or "onboarding@resend.dev"
+    )
+
+    brevo_key = os.getenv("BREVO_API_KEY", "").strip()
+    if brevo_key:
+        try:
+            resp = httpx.post(
+                "https://api.brevo.com/v3/smtp/email",
+                headers={"api-key": brevo_key, "Content-Type": "application/json"},
+                json={
+                    "sender": {"name": "CropCare AI", "email": sender_email},
+                    "to": [{"email": identifier}],
+                    "subject": subject,
+                    "textContent": body_text,
+                },
+                timeout=12.0,
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            logger.info("OTP email dispatched via Brevo API to %s", mask_contact(identifier, "email"))
+            return {"delivery_mode": "brevo_https"}
+        except Exception as exc:
+            logger.error("Brevo HTTPS email delivery failed: %s", exc)
+            raise HTTPException(
+                status_code=502,
+                detail=f"Brevo email delivery failed ({exc}). Check BREVO_API_KEY and verified sender SMTP_FROM.",
+            )
+
+    resend_key = os.getenv("RESEND_API_KEY", "").strip()
+    if resend_key:
+        try:
+            resend_from = os.getenv("RESEND_FROM", "").strip() or sender_email
+            resp = httpx.post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
+                json={
+                    "from": resend_from,
+                    "to": [identifier],
+                    "subject": subject,
+                    "text": body_text,
+                },
+                timeout=12.0,
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            logger.info("OTP email dispatched via Resend API to %s", mask_contact(identifier, "email"))
+            return {"delivery_mode": "resend_https"}
+        except Exception as exc:
+            logger.error("Resend HTTPS email delivery failed: %s", exc)
+            raise HTTPException(
+                status_code=502,
+                detail=f"Resend email delivery failed ({exc}). Check RESEND_API_KEY and RESEND_FROM.",
+            )
 
     smtp_host = os.getenv("SMTP_HOST", "").strip()
     smtp_user = os.getenv("SMTP_USER", "").strip()
@@ -646,19 +710,16 @@ def deliver_otp(identifier: str, channel: str, otp_code: str, purpose: str) -> d
         raise HTTPException(
             status_code=503,
             detail=(
-                "Email OTP service is not configured. Add SMTP_HOST, SMTP_PORT, "
-                "SMTP_USER, and SMTP_PASSWORD to crop-disease-backend/.env."
+                "Email OTP service is not configured. Add BREVO_API_KEY / RESEND_API_KEY "
+                "(recommended for Render Free) or SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASSWORD."
             ),
         )
     smtp_port = int(os.getenv("SMTP_PORT", "587"))
     msg = EmailMessage()
-    msg["Subject"] = f"CropCare AI Verification OTP ({purpose.title()})"
+    msg["Subject"] = subject
     msg["From"] = os.getenv("SMTP_FROM", "").strip() or smtp_user
     msg["To"] = identifier
-    msg.set_content(
-        f"Your CropCare AI 6-digit verification OTP is: {otp_code}\n\n"
-        f"Valid for 5 minutes. Do not share this code with anyone."
-    )
+    msg.set_content(body_text)
     try:
         if smtp_port == 465:
             with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10) as server:
@@ -675,5 +736,8 @@ def deliver_otp(identifier: str, channel: str, otp_code: str, purpose: str) -> d
         logger.error("SMTP email delivery failed (%s:%s): %s", smtp_host, smtp_port, exc)
         raise HTTPException(
             status_code=502,
-            detail=f"SMTP email delivery failed ({exc}). Check SMTP_HOST/PORT/USER/PASSWORD in .env.",
+            detail=(
+                f"SMTP email delivery failed ({exc}). Note: Render Free tier blocks outbound "
+                "SMTP ports 25/465/587 — set BREVO_API_KEY or RESEND_API_KEY instead."
+            ),
         )
