@@ -324,7 +324,32 @@ def require_admin(
 
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_E164_PHONE_RE = re.compile(r"^\+[1-9]\d{7,14}$")
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,30}$")
+
+
+def normalize_phone_number(raw: str) -> Optional[str]:
+    """
+    Normalize mobile phone inputs into strict E.164 format (e.g. +919876543210).
+    Supports explicit +<country><digits> (8-15 digits) as well as 10-digit / 0-prefixed /
+    91-prefixed Indian mobile numbers. Returns None if not a valid mobile number.
+    """
+    cleaned = re.sub(r"[\s\-().]+", "", (raw or "").strip())
+    if not cleaned:
+        return None
+    if cleaned.startswith("00"):
+        cleaned = "+" + cleaned[2:]
+    if cleaned.startswith("+"):
+        return cleaned if _E164_PHONE_RE.match(cleaned) else None
+    if not cleaned.isdigit():
+        return None
+    if len(cleaned) == 10 and cleaned[0] in "6789":
+        return f"+91{cleaned}"
+    if len(cleaned) == 11 and cleaned.startswith("0") and cleaned[1] in "6789":
+        return f"+91{cleaned[1:]}"
+    if len(cleaned) == 12 and cleaned.startswith("91") and cleaned[2] in "6789":
+        return f"+{cleaned}"
+    return None
 
 
 def validate_username(username: str) -> str:
@@ -593,20 +618,39 @@ def verify_and_save_expert_document(
     return safe_name, sha
 
 
-def detect_and_normalize_identifier(identifier: str, channel: str = "email") -> tuple[str, str]:
+def detect_and_normalize_identifier(identifier: str, channel: str = "auto") -> tuple[str, str]:
     raw = (identifier or "").strip()
-    if not _EMAIL_RE.match(raw):
+    req_chan = (channel or "auto").strip().lower()
+    if req_chan == "sms":
         raise HTTPException(
             status_code=400,
-            detail="Enter a valid email address (login and registration are email-only).",
+            detail="SMS OTP is disabled. Use WhatsApp OTP for mobile numbers or Email OTP.",
         )
-    req_chan = (channel or "email").strip().lower()
-    if req_chan not in ("auto", "email"):
+    if req_chan not in ("auto", "email", "whatsapp"):
         raise HTTPException(
             status_code=400,
-            detail="Only email OTP verification is enabled.",
+            detail="Unsupported OTP channel. Only Email and WhatsApp OTP are supported (SMS is disabled).",
         )
-    return raw.lower(), "email"
+
+    if req_chan == "email" or (req_chan == "auto" and "@" in raw):
+        if not _EMAIL_RE.match(raw):
+            msg = (
+                "Enter a valid email address."
+                if req_chan == "email"
+                else "Enter a valid email address or mobile number (+919876543210)."
+            )
+            raise HTTPException(status_code=400, detail=msg)
+        return raw.lower(), "email"
+
+    phone = normalize_phone_number(raw)
+    if not phone:
+        msg = (
+            "Enter a valid mobile number (e.g. +919876543210 or 10-digit number) for WhatsApp OTP."
+            if req_chan == "whatsapp"
+            else "Enter a valid email address or mobile number (e.g. +919876543210)."
+        )
+        raise HTTPException(status_code=400, detail=msg)
+    return phone, "whatsapp"
 
 
 def mask_contact(identifier: str, channel: str = "email") -> str:
@@ -614,6 +658,9 @@ def mask_contact(identifier: str, channel: str = "email") -> str:
         local, dom = identifier.split("@", 1)
         head = local[:2] if len(local) >= 2 else local[:1]
         return f"{head}***@{dom}"
+    if identifier.startswith("+") and len(identifier) >= 6:
+        stars = "*" * max(3, len(identifier) - 7)
+        return f"{identifier[:3]}{stars}{identifier[-4:]}"
     return "****"
 
 
@@ -630,16 +677,153 @@ def otp_expiry_iso(ttl_minutes: int = 5) -> str:
     return (datetime.now(timezone.utc) + timedelta(minutes=ttl_minutes)).isoformat()
 
 
+def _deliver_whatsapp_otp(phone_e164: str, otp_code: str, purpose: str) -> dict:
+    """
+    Dispatches a 6-digit OTP strictly via WhatsApp (Meta WhatsApp Cloud API or Twilio WhatsApp).
+    SMS is intentionally not supported.
+    """
+    message_text = (
+        f"Your CropCare AI verification OTP ({purpose}) is: {otp_code}\n\n"
+        f"Valid for 5 minutes. Do not share this code with anyone."
+    )
+
+    wa_phone_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip()
+    wa_token = os.getenv("WHATSAPP_ACCESS_TOKEN", "").strip()
+    if wa_phone_id and wa_token:
+        api_version = os.getenv("WHATSAPP_API_VERSION", "v21.0").strip() or "v21.0"
+        template_name = os.getenv("WHATSAPP_TEMPLATE_NAME", "").strip()
+        template_lang = os.getenv("WHATSAPP_TEMPLATE_LANG", "en_US").strip() or "en_US"
+        include_copy_btn = os.getenv("WHATSAPP_TEMPLATE_COPY_BUTTON", "false").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        to_digits = phone_e164.lstrip("+")
+
+        if template_name:
+            components = [
+                {
+                    "type": "body",
+                    "parameters": [{"type": "text", "text": otp_code}],
+                }
+            ]
+            if include_copy_btn:
+                components.append(
+                    {
+                        "type": "button",
+                        "sub_type": "url",
+                        "index": "0",
+                        "parameters": [{"type": "text", "text": otp_code}],
+                    }
+                )
+            payload = {
+                "messaging_product": "whatsapp",
+                "recipient_type": "individual",
+                "to": to_digits,
+                "type": "template",
+                "template": {
+                    "name": template_name,
+                    "language": {"code": template_lang},
+                    "components": components,
+                },
+            }
+        else:
+            payload = {
+                "messaging_product": "whatsapp",
+                "recipient_type": "individual",
+                "to": to_digits,
+                "type": "text",
+                "text": {"preview_url": False, "body": message_text},
+            }
+
+        try:
+            resp = httpx.post(
+                f"https://graph.facebook.com/{api_version}/{wa_phone_id}/messages",
+                headers={
+                    "Authorization": f"Bearer {wa_token}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=12.0,
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:250]}")
+            logger.info(
+                "OTP dispatched via Meta WhatsApp Cloud API to %s",
+                mask_contact(phone_e164, "whatsapp"),
+            )
+            return {"delivery_mode": "whatsapp_meta"}
+        except Exception as exc:
+            logger.error("Meta WhatsApp OTP delivery failed: %s", exc)
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    f"Meta WhatsApp delivery failed ({exc}). "
+                    "Check WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_ACCESS_TOKEN, and template/recipient settings."
+                ),
+            )
+
+    tw_sid = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
+    tw_token = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+    tw_from = os.getenv("TWILIO_WHATSAPP_FROM", "").strip()
+    if tw_sid and tw_token and tw_from:
+        from_wa = tw_from if tw_from.startswith("whatsapp:") else f"whatsapp:{tw_from}"
+        to_wa = phone_e164 if phone_e164.startswith("whatsapp:") else f"whatsapp:{phone_e164}"
+        try:
+            resp = httpx.post(
+                f"https://api.twilio.com/2010-04-01/Accounts/{tw_sid}/Messages.json",
+                auth=(tw_sid, tw_token),
+                data={"From": from_wa, "To": to_wa, "Body": message_text},
+                timeout=12.0,
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:250]}")
+            logger.info(
+                "OTP dispatched via Twilio WhatsApp to %s",
+                mask_contact(phone_e164, "whatsapp"),
+            )
+            return {"delivery_mode": "whatsapp_twilio"}
+        except Exception as exc:
+            logger.error("Twilio WhatsApp OTP delivery failed: %s", exc)
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    f"Twilio WhatsApp delivery failed ({exc}). "
+                    "Check TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_WHATSAPP_FROM, and sandbox join."
+                ),
+            )
+
+    raise HTTPException(
+        status_code=503,
+        detail=(
+            "WhatsApp OTP service is not configured. Set Meta Cloud API "
+            "(WHATSAPP_PHONE_NUMBER_ID + WHATSAPP_ACCESS_TOKEN) or Twilio WhatsApp "
+            "(TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN + TWILIO_WHATSAPP_FROM). SMS is disabled."
+        ),
+    )
+
+
 def deliver_otp(identifier: str, channel: str, otp_code: str, purpose: str) -> dict:
     """
-    Dispatches 6-digit OTP to the user's configured Email address.
-    Uses HTTPS email APIs (Brevo / Resend over port 443, compatible with Render Free)
-    when configured, or falls back to standard SMTP. Never exposes raw OTP in responses.
+    Dispatches 6-digit OTP to the user's configured Email address or WhatsApp number.
+    Uses HTTPS APIs (Brevo/Resend for Email; Meta WhatsApp Cloud API / Twilio WhatsApp for Mobile).
+    SMS is explicitly disabled. Never exposes raw OTP in responses.
     """
     _load_dotenv_file()
 
-    if channel != "email":
-        raise HTTPException(status_code=400, detail="Only email OTP verification is supported.")
+    clean_chan = (channel or "").strip().lower()
+    if clean_chan == "sms":
+        raise HTTPException(
+            status_code=400,
+            detail="SMS OTP is disabled. Use WhatsApp OTP for mobile numbers or Email OTP.",
+        )
+    if clean_chan == "whatsapp":
+        return _deliver_whatsapp_otp(identifier, otp_code, purpose)
+    if clean_chan != "email":
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported OTP channel. Only Email and WhatsApp OTP verification are supported.",
+        )
 
     subject = f"CropCare AI Verification OTP ({purpose.title()})"
     body_text = (

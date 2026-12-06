@@ -22,6 +22,7 @@ export default function Register() {
 
   // Stage flow: 'email' -> 'otp' -> 'credentials'
   const [stage, setStage] = useState('email')
+  const [contactChannel, setContactChannel] = useState('email') // 'email' | 'whatsapp'
   const [email, setEmail] = useState('')
   const [otpChallenge, setOtpChallenge] = useState(null)
   const [otpCode, setOtpCode] = useState('')
@@ -51,14 +52,15 @@ export default function Register() {
     try {
       const res = await requestOtp({
         identifier: email,
-        channel: 'email',
+        channel: contactChannel,
         purpose: 'register',
       })
       setOtpChallenge(res)
       setStage('otp')
-      setNotice(`Verification OTP sent to ${res.masked_target}. Check your email inbox.`)
+      const viaLabel = res.channel === 'whatsapp' ? 'WhatsApp' : 'your email inbox'
+      setNotice(`Verification OTP sent to ${res.masked_target} via ${viaLabel}.`)
     } catch (err) {
-      setError(err.message || 'Could not send email OTP.')
+      setError(err.message || `Could not send ${contactChannel === 'whatsapp' ? 'WhatsApp' : 'email'} OTP.`)
     } finally {
       setLoading(false)
     }
@@ -76,11 +78,16 @@ export default function Register() {
         otp_code: otpCode.trim(),
         purpose: 'register',
       })
+      if (res.identifier || res.email) {
+        setEmail(res.identifier || res.email)
+      }
       setVerificationToken(res.verification_token)
       setStage('credentials')
-      setNotice('Email verified! Now set your unique username and password.')
+      setNotice(
+        `${res.channel === 'whatsapp' ? 'WhatsApp mobile' : 'Email'} verified! Now set your unique username and password.`
+      )
     } catch (err) {
-      setError(err.message || 'Email OTP verification failed.')
+      setError(err.message || 'OTP verification failed.')
     } finally {
       setLoading(false)
     }
@@ -149,7 +156,8 @@ export default function Register() {
                 : 'border-emerald-500/40 bg-emerald-900/50 text-emerald-300'
             }`}
           >
-            1. {t.registerStepEmail} {stage === 'credentials' ? '✓' : ''}
+            1. {contactChannel === 'whatsapp' ? t.registerStepMobile : t.registerStepEmail}{' '}
+            {stage === 'credentials' ? '✓' : ''}
           </div>
           <div
             className={`rounded-lg border px-2 py-1.5 ${
@@ -164,18 +172,60 @@ export default function Register() {
 
         {stage === 'email' && (
           <form onSubmit={handleSendOtp} className="space-y-4 text-xs">
+            <div className="grid grid-cols-2 gap-2 rounded-xl border border-emerald-400/25 bg-emerald-900/40 p-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setContactChannel('email')
+                  setEmail('')
+                  setError('')
+                  setNotice('')
+                }}
+                className={`rounded-lg px-3 py-2 font-bold transition ${
+                  contactChannel === 'email'
+                    ? 'bg-emerald-500 text-emerald-950 shadow'
+                    : 'text-emerald-200/80 hover:bg-emerald-800/40'
+                }`}
+              >
+                ✉️ {t.authMethodEmail}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setContactChannel('whatsapp')
+                  setEmail('')
+                  setError('')
+                  setNotice('')
+                }}
+                className={`rounded-lg px-3 py-2 font-bold transition ${
+                  contactChannel === 'whatsapp'
+                    ? 'bg-lime-400 text-emerald-950 shadow'
+                    : 'text-emerald-200/80 hover:bg-emerald-800/40'
+                }`}
+              >
+                💬 {t.authMethodWhatsApp}
+              </button>
+            </div>
+
             <div>
               <label className="mb-1 block font-bold text-emerald-200">
-                {t.authIdentifierLabel}
+                {contactChannel === 'whatsapp' ? t.authMobileLabel : t.authIdentifierLabel}
               </label>
               <input
-                type="email"
+                type={contactChannel === 'whatsapp' ? 'tel' : 'email'}
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="name@example.com"
+                placeholder={
+                  contactChannel === 'whatsapp' ? '+91 98765 43210' : 'name@example.com'
+                }
                 className="w-full rounded-xl border border-emerald-400/30 bg-emerald-900/70 px-3 py-2.5 text-white placeholder-emerald-200/40"
               />
+              {contactChannel === 'whatsapp' && (
+                <p className="mt-1.5 text-[11px] font-medium text-lime-200/85">
+                  💬 {t.authWhatsappOnlyHint}
+                </p>
+              )}
             </div>
 
             {error && (
@@ -189,7 +239,11 @@ export default function Register() {
               disabled={loading}
               className="w-full rounded-xl bg-gradient-to-r from-emerald-500 to-lime-400 py-2.5 font-extrabold text-emerald-950 shadow-lg hover:brightness-110 disabled:opacity-60"
             >
-              {loading ? '...' : t.authSendOtpBtn}
+              {loading
+                ? '...'
+                : contactChannel === 'whatsapp'
+                  ? t.authSendWhatsAppOtpBtn
+                  : t.authSendOtpBtn}
             </button>
           </form>
         )}
@@ -198,10 +252,13 @@ export default function Register() {
           <form onSubmit={handleVerifyOtp} className="space-y-4 text-xs">
             <div className="rounded-xl border border-lime-400/35 bg-emerald-900/50 p-3">
               <p className="font-bold text-lime-300">
-                📩 {t.authOtpSentLabel}: {otpChallenge?.masked_target || email}
+                {otpChallenge?.channel === 'whatsapp' ? '💬' : '📩'} {t.authOtpSentLabel}:{' '}
+                {otpChallenge?.masked_target || email}
               </p>
               <p className="mt-1 text-[11px] text-emerald-100/80">
-                Enter the 6-digit verification code sent exclusively to your inbox.
+                {otpChallenge?.channel === 'whatsapp'
+                  ? 'Enter the 6-digit verification code sent to your WhatsApp messages.'
+                  : 'Enter the 6-digit verification code sent exclusively to your inbox.'}
               </p>
             </div>
 

@@ -632,12 +632,25 @@ def test_auth_rbac_reminders_triage_and_feedback_export(monkeypatch):
     monkeypatch.delenv("SMTP_USER", raising=False)
     monkeypatch.delenv("SMTP_PASSWORD", raising=False)
 
-    # Phone number must be rejected (email-only authentication)
-    phone_reject = client.post(
+    # SMS channel must always be rejected (WhatsApp or Email only)
+    sms_reject = client.post(
         "/auth/request-otp",
-        json={"identifier": "+919876543210", "purpose": "register"},
+        json={"identifier": "+919876543210", "channel": "sms", "purpose": "register"},
     )
-    assert phone_reject.status_code == 400
+    assert sms_reject.status_code == 400
+    assert "SMS" in sms_reject.json()["detail"]
+
+    # Unconfigured WhatsApp returns 503 cleanly (never falls back to SMS or exposes OTP)
+    monkeypatch.delenv("WHATSAPP_PHONE_NUMBER_ID", raising=False)
+    monkeypatch.delenv("WHATSAPP_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("TWILIO_ACCOUNT_SID", raising=False)
+    monkeypatch.delenv("TWILIO_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("TWILIO_WHATSAPP_FROM", raising=False)
+    wa_unconfigured = client.post(
+        "/auth/request-otp",
+        json={"identifier": "+919876543210", "channel": "whatsapp", "purpose": "register"},
+    )
+    assert wa_unconfigured.status_code == 503
 
     # Without SMTP configured, OTP endpoint returns HTTP 503 cleanly (never exposes OTP!)
     unconfigured = client.post(
@@ -1586,3 +1599,154 @@ def test_postgres_database_url_sql_adapter(monkeypatch):
         cur = conn.execute("INSERT INTO scans (class_key, is_ood) VALUES (?, ?)", ("Tomato___Early_blight", False))
         assert cur.lastrowid == 42
     assert executed[-1][1] == ("Tomato___Early_blight", 0)
+
+
+def test_mobile_whatsapp_otp_registration_login_and_reset(monkeypatch):
+    import re
+    import sqlite3
+    import uuid
+    from app import auth_service, main as main_module
+    from app.database import DB_PATH
+
+    monkeypatch.setattr(auth_service, "_load_dotenv_file", lambda: None)
+    main_module._RATE_BUCKETS.clear()
+    with sqlite3.connect(str(DB_PATH)) as _conn:
+        _conn.execute("DELETE FROM auth_rate_limits")
+        _conn.commit()
+    auth_service._OTP_REQUESTS.clear()
+    auth_service._LOGIN_FAILURES.clear()
+
+    # Ensure SMS channel is explicitly rejected even with valid mobile
+    sms_resp = client.post(
+        "/auth/request-otp",
+        json={"identifier": "9876543210", "channel": "sms", "purpose": "register"},
+    )
+    assert sms_resp.status_code == 400
+
+    # Unique 10-digit Indian mobile number starting with 9
+    suffix = f"{int(uuid.uuid4().hex[:8], 16) % 100000000:08d}"
+    bare_mobile = f"98{suffix}"
+    e164_mobile = f"+91{bare_mobile}"
+    wa_username = f"wa_farmer_{uuid.uuid4().hex[:6]}"
+
+    captured_calls = []
+
+    class _FakeHttpResp:
+        status_code = 200
+        text = '{"messages":[{"id":"wamid.test"}]}'
+
+    def fake_httpx_post(url, **kwargs):
+        captured_calls.append({"url": url, **kwargs})
+        return _FakeHttpResp()
+
+    monkeypatch.setattr(auth_service.httpx, "post", fake_httpx_post)
+
+    # 1. Meta WhatsApp Cloud API registration flow
+    monkeypatch.setenv("WHATSAPP_PHONE_NUMBER_ID", "123456789012345")
+    monkeypatch.setenv("WHATSAPP_ACCESS_TOKEN", "meta-test-token")
+    monkeypatch.setenv("WHATSAPP_TEMPLATE_NAME", "cropcare_otp")
+
+    req_otp = client.post(
+        "/auth/request-otp",
+        json={"identifier": bare_mobile, "channel": "whatsapp", "purpose": "register"},
+    )
+    assert req_otp.status_code == 200
+    req_data = req_otp.json()
+    assert req_data["channel"] == "whatsapp"
+    assert req_data["delivery_mode"] == "whatsapp_meta"
+    assert req_data["masked_target"].startswith("+91")
+    assert len(captured_calls) == 1
+    assert "graph.facebook.com" in captured_calls[0]["url"]
+    meta_payload = captured_calls[0]["json"]
+    assert meta_payload["messaging_product"] == "whatsapp"
+    assert meta_payload["to"] == e164_mobile.lstrip("+")
+    otp_code = meta_payload["template"]["components"][0]["parameters"][0]["text"]
+    assert len(otp_code) == 6 and otp_code.isdigit()
+
+    verify_resp = client.post(
+        "/auth/verify-email-otp",
+        json={
+            "challenge_id": req_data["challenge_id"],
+            "identifier": bare_mobile,
+            "otp_code": otp_code,
+            "purpose": "register",
+        },
+    )
+    assert verify_resp.status_code == 200
+    assert verify_resp.json()["identifier"] == e164_mobile
+    assert verify_resp.json()["channel"] == "whatsapp"
+    stage_token = verify_resp.json()["verification_token"]
+
+    reg_resp = client.post(
+        "/auth/register",
+        data={
+            "email": e164_mobile,
+            "verification_token": stage_token,
+            "username": wa_username,
+            "password": "PassWord123!",
+            "display_name": "WhatsApp Farmer",
+            "role": "farmer",
+        },
+    )
+    assert reg_resp.status_code == 200
+    assert reg_resp.json()["user"]["identifier"] == e164_mobile
+
+    # Login with bare 10-digit mobile and with +91 E.164 mobile
+    login_bare = client.post(
+        "/auth/login",
+        json={"identifier": bare_mobile, "password": "PassWord123!"},
+    )
+    assert login_bare.status_code == 200
+
+    # 2. Password reset via Twilio WhatsApp fallback
+    monkeypatch.delenv("WHATSAPP_PHONE_NUMBER_ID", raising=False)
+    monkeypatch.delenv("WHATSAPP_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("WHATSAPP_TEMPLATE_NAME", raising=False)
+    monkeypatch.setenv("TWILIO_ACCOUNT_SID", "ACtest00000000000000000000000000")
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "twilio-test-token")
+    monkeypatch.setenv("TWILIO_WHATSAPP_FROM", "+14155238886")
+
+    reset_req = client.post(
+        "/auth/request-otp",
+        json={"identifier": bare_mobile, "purpose": "reset"},
+    )
+    assert reset_req.status_code == 200
+    reset_data = reset_req.json()
+    assert reset_data["channel"] == "whatsapp"
+    assert reset_data["delivery_mode"] == "whatsapp_twilio"
+    assert reset_data["resolved_identifier"] == e164_mobile
+    assert "api.twilio.com" in captured_calls[1]["url"]
+    tw_data = captured_calls[1]["data"]
+    assert tw_data["From"] == "whatsapp:+14155238886"
+    assert tw_data["To"] == f"whatsapp:{e164_mobile}"
+    m = re.search(r"\b(\d{6})\b", tw_data["Body"])
+    assert m is not None
+    reset_otp = m.group(1)
+
+    verify_reset = client.post(
+        "/auth/verify-email-otp",
+        json={
+            "challenge_id": reset_data["challenge_id"],
+            "identifier": reset_data["resolved_identifier"],
+            "otp_code": reset_otp,
+            "purpose": "reset",
+        },
+    )
+    assert verify_reset.status_code == 200
+    reset_token = verify_reset.json()["verification_token"]
+
+    reset_done = client.post(
+        "/auth/reset-password",
+        json={
+            "email": e164_mobile,
+            "reset_token": reset_token,
+            "new_password": "NewPassWord456!",
+        },
+    )
+    assert reset_done.status_code == 200
+
+    login_new = client.post(
+        "/auth/login",
+        json={"identifier": e164_mobile, "password": "NewPassWord456!"},
+    )
+    assert login_new.status_code == 200

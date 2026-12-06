@@ -160,6 +160,11 @@ describe('CropCare AI Frontend Core Suites', () => {
     expect(screen.getByText(/Create CropCare Account/i)).toBeInTheDocument()
     expect(screen.getByText(/1\. Verify Email/i)).toBeInTheDocument()
     expect(screen.getByText(/2\. Set Username & Password/i)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Mobile \(WhatsApp OTP\)/i }))
+    expect(screen.getByText(/1\. Verify WhatsApp Mobile/i)).toBeInTheDocument()
+    expect(screen.getByText(/Mobile Number \(WhatsApp\)/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Send WhatsApp OTP/i })).toBeInTheDocument()
+    expect(screen.getByText(/SMS is not used/i)).toBeInTheDocument()
     expect(screen.getByText(/Nutrient Deficiency vs\. Pest/i)).toBeInTheDocument()
   })
 

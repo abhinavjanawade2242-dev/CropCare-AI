@@ -48,6 +48,7 @@ from app.auth_service import (
     is_production_mode,
     is_strict_auth_required,
     mask_contact,
+    normalize_phone_number,
     otp_expiry_iso,
     record_login_failure,
     require_admin,
@@ -878,28 +879,37 @@ def request_auth_otp(payload: OtpRequestPayload, request: Request):
 
     raw_ident = (payload.identifier or "").strip().lower()
     client_ip = get_client_ip(request)
+    if (payload.channel or "").strip().lower() == "sms":
+        raise HTTPException(
+            status_code=400,
+            detail="SMS OTP is disabled. Use WhatsApp OTP for mobile numbers or Email OTP.",
+        )
 
     if purpose == "reset":
         if not raw_ident:
             raise HTTPException(
                 status_code=400,
-                detail="Please enter your registered email or username.",
+                detail="Please enter your registered email, mobile number, or username.",
             )
-        check_otp_rate_limit(raw_ident, client_ip)
+        phone_cand = normalize_phone_number(payload.identifier)
+        rate_key = phone_cand or raw_ident
+        check_otp_rate_limit(rate_key, client_ip)
         record_audit_log(
             event_type="otp_requested",
-            target_identifier=raw_ident,
+            target_identifier=rate_key,
             ip_address=client_ip,
             detail=f"purpose={purpose}",
         )
         existing_profile = get_user_by_login_key(raw_ident)
+        if existing_profile is None and phone_cand:
+            existing_profile = get_user_by_login_key(phone_cand)
         if existing_profile is None:
             raise HTTPException(
                 status_code=404,
-                detail="No registered user found with this email or username.",
+                detail="No registered user found with this email, mobile number, or username.",
             )
         ident = existing_profile["identifier"]
-        channel = "email"
+        channel = "whatsapp" if ident.startswith("+") else "email"
     else:
         ident, channel = detect_and_normalize_identifier(payload.identifier, payload.channel)
         check_otp_rate_limit(ident, client_ip)
@@ -916,7 +926,7 @@ def request_auth_otp(payload: OtpRequestPayload, request: Request):
                 "channel": channel,
                 "masked_target": mask_contact(ident, channel),
                 "expires_in_seconds": 300,
-                "delivery_mode": "smtp_email",
+                "delivery_mode": "whatsapp_meta" if channel == "whatsapp" else "smtp_email",
             }
 
     challenge_id = uuid.uuid4().hex
@@ -939,12 +949,13 @@ def request_auth_otp(payload: OtpRequestPayload, request: Request):
     }
     if purpose == "reset":
         resp["resolved_email"] = ident
+        resp["resolved_identifier"] = ident
     return resp
 
 
 @app.post("/auth/verify-email-otp")
 def verify_email_otp(payload: OtpVerifyPayload):
-    ident, _ = detect_and_normalize_identifier(payload.identifier, "email")
+    ident, channel = detect_and_normalize_identifier(payload.identifier, "auto")
     purpose = (payload.purpose or "register").strip().lower()
     if purpose not in ("register", "reset"):
         raise HTTPException(status_code=400, detail="Invalid verification purpose.")
@@ -962,6 +973,8 @@ def verify_email_otp(payload: OtpVerifyPayload):
     return {
         "verified": True,
         "email": ident,
+        "identifier": ident,
+        "channel": channel,
         "purpose": purpose,
         "verification_token": stage_token,
     }
@@ -983,11 +996,11 @@ async def register_account(
     issuing_body: str = Form(""),
     document: Optional[UploadFile] = File(None),
 ):
-    ident, _ = detect_and_normalize_identifier(email, "email")
+    ident, _ = detect_and_normalize_identifier(email, "auto")
     if not verify_otp_stage_token(verification_token, ident, "register"):
         raise HTTPException(
             status_code=403,
-            detail="Email OTP verification is required before setting username and password.",
+            detail="Email or WhatsApp OTP verification is required before setting username and password.",
         )
 
     clean_username = validate_username(username)
@@ -1075,32 +1088,36 @@ async def register_account(
 def login_account(payload: UserLogin, request: Request, response: Response):
     clean_key = (payload.identifier or "").strip().lower()
     if not clean_key or not payload.password:
-        raise HTTPException(status_code=400, detail="Enter your username or email and password.")
+        raise HTTPException(status_code=400, detail="Enter your username, email, or mobile number and password.")
 
+    phone_cand = normalize_phone_number(payload.identifier)
+    rate_key = phone_cand or clean_key
     client_ip = get_client_ip(request)
     try:
-        check_login_rate_limit(clean_key, client_ip)
+        check_login_rate_limit(rate_key, client_ip)
     except HTTPException:
         record_audit_log(
             event_type="login_locked",
-            target_identifier=clean_key,
+            target_identifier=rate_key,
             ip_address=client_ip,
             detail="Too many failed login attempts",
         )
         raise
 
     record = get_user_by_login_key(clean_key)
+    if record is None and phone_cand:
+        record = get_user_by_login_key(phone_cand)
     if record is None or not verify_password(payload.password, record["password_hash"]):
-        record_login_failure(clean_key, client_ip)
+        record_login_failure(rate_key, client_ip)
         record_audit_log(
             event_type="login_failed",
-            target_identifier=clean_key,
+            target_identifier=rate_key,
             ip_address=client_ip,
             detail="Invalid credentials",
         )
-        raise HTTPException(status_code=401, detail="Invalid username/email or password.")
+        raise HTTPException(status_code=401, detail="Invalid username/email/mobile or password.")
 
-    clear_login_failures(clean_key, client_ip)
+    clear_login_failures(rate_key, client_ip)
     user = {
         "id": record["id"],
         "created_at": record["created_at"],
@@ -1150,11 +1167,11 @@ def logout_account(
 
 @app.post("/auth/reset-password")
 def reset_password(payload: PasswordResetPayload, request: Request, response: Response):
-    ident, _ = detect_and_normalize_identifier(payload.email, "email")
+    ident, _ = detect_and_normalize_identifier(payload.email, "auto")
     if not verify_otp_stage_token(payload.reset_token, ident, "reset"):
         raise HTTPException(
             status_code=403,
-            detail="Email OTP verification is required before resetting your password.",
+            detail="Email or WhatsApp OTP verification is required before resetting your password.",
         )
     validate_password_strength(payload.new_password)
 

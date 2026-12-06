@@ -48,12 +48,13 @@ export default function Login() {
     try {
       const res = await requestOtp({
         identifier: resetEmail,
-        channel: 'email',
+        channel: 'auto',
         purpose: 'reset',
       })
       setResetChallenge(res)
       setForgotStage('otp')
-      setNotice(`6-digit reset OTP sent to ${res.masked_target}. Check your email inbox.`)
+      const via = res.channel === 'whatsapp' ? 'WhatsApp' : 'your email inbox'
+      setNotice(`6-digit reset OTP sent to ${res.masked_target} via ${via}.`)
     } catch (err) {
       setError(err.message || 'Unable to send reset OTP.')
     } finally {
@@ -75,7 +76,9 @@ export default function Login() {
       })
       setResetStageToken(res.verification_token)
       setForgotStage('newpass')
-      setNotice('Email OTP verified. Set your new password below.')
+      setNotice(
+        `${res.channel === 'whatsapp' ? 'WhatsApp' : 'Email'} OTP verified. Set your new password below.`
+      )
     } catch (err) {
       setError(err.message || 'OTP verification failed.')
     } finally {
@@ -190,7 +193,7 @@ export default function Login() {
                 required
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="username or name@example.com"
+                placeholder="username, name@example.com, or +91 98765 43210"
                 className="w-full rounded-xl border border-emerald-400/30 bg-emerald-900/70 px-3 py-2.5 text-white placeholder-emerald-200/40 focus:outline-none focus:ring-1 focus:ring-lime-400"
               />
             </div>
@@ -272,7 +275,7 @@ export default function Login() {
                   required
                   value={resetEmail}
                   onChange={(e) => setResetEmail(e.target.value)}
-                  placeholder="username or name@example.com"
+                  placeholder="username, name@example.com, or +91 98765 43210"
                   className="w-full rounded-xl border border-emerald-400/30 bg-emerald-900/70 px-3 py-2.5 text-white"
                 />
                 <button
